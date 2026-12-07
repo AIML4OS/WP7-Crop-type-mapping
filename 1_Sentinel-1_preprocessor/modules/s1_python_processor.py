@@ -65,13 +65,17 @@ REGIONAL_DOY_PROFILES = {
         "countries": ["PT", "ES", "IT", "EL", "GR", "CY", "MT", "HR", "AL", "TR", "ME", "MK"],
         "doys": [45, 65, 85, 105, 120, 135, 150, 165, 180, 200, 220, 240, 260, 280],
     },
+    "TRANSITIONAL_FR": {
+        "countries": ["FR"],
+        "doys": [55, 70, 85, 105, 119, 132, 146, 161, 175, 189, 203, 217, 231, 252, 273, 287],
+    },
     "NORTHERN": {
         "countries": ["SE", "FI", "EE", "LT", "LV", "NO", "IS"],
         "doys": [105, 120, 135, 150, 165, 180, 195, 210, 225, 240, 255, 270, 285, 300],
     },
     "CONTINENTAL": {
         "countries": [
-            "PL", "NL", "DE", "FR", "BE", "LU", "AT", "CZ", "SK",
+            "PL", "NL", "DE", "BE", "LU", "AT", "CZ", "SK",
             "HU", "RO", "BG", "SI", "DK", "IE", "UK", "CH", "RS", "LI"
         ],
         "doys": [80, 105, 119, 132, 146, 161, 175, 189, 203, 217, 231, 252, 273, 287],
@@ -80,7 +84,7 @@ REGIONAL_DOY_PROFILES = {
 
 
 def get_regional_doys(country_code: str) -> list[int]:
-    """Return the 14 standardized agricultural DOYs for a given country."""
+    """Return standardized agricultural DOYs for a given country."""
     c = country_code.upper()
     for profile in REGIONAL_DOY_PROFILES.values():
         if c in profile["countries"]:
@@ -131,10 +135,113 @@ def load_optimal_country_orbits(country_code: str, aux_dir: pathlib.Path = None)
     return [], None
 
 
+def infer_country_code_from_path(shp_path: pathlib.Path | str | None, country_code: str | None = None) -> str:
+    """Infer uppercase 2-letter country code from explicit argument or shapefile path."""
+    if country_code:
+        return str(country_code).strip().upper()
+    if shp_path:
+        p = pathlib.Path(shp_path)
+        stem = p.stem.upper()
+        for prefix in ("NUTS2_", "NUTS0_", "NUTS_"):
+            if stem.startswith(prefix) and len(stem) >= len(prefix) + 2:
+                candidate = stem[len(prefix):len(prefix) + 2]
+                if candidate.isalpha():
+                    return candidate
+        if len(p.parent.name) == 2 and p.parent.name.isalpha():
+            return p.parent.name.upper()
+    return ""
+
+
+def is_overseas_territory_4326(geom_4326: ogr.Geometry | None, country_code: str | None) -> bool:
+    """Return True when an EPSG:4326 polygon falls outside continental territory (e.g. FR DOM-TOM)."""
+    c_up = (country_code or "").strip().upper()
+    if not c_up or geom_4326 is None or geom_4326.IsEmpty():
+        return False
+    env = geom_4326.GetEnvelope()  # (minX, maxX, minY, maxY) in lon/lat order
+    if c_up == "FR" and (env[0] < -10.0 or env[2] < 38.0):
+        return True
+    if c_up == "ES" and (env[0] < -11.0 or env[2] < 34.0):
+        return True
+    if c_up == "NO" and env[3] > 72.0:
+        return True
+    return False
+
+
+def load_shapefile_geometry_filtered(
+    shp_path: pathlib.Path | str,
+    target_epsg: int = 4326,
+    country_code: str | None = None,
+    attribute_filter: str | None = None,
+    make_valid: bool = False,
+) -> ogr.Geometry | None:
+    """Load and union shapefile geometries transformed to target_epsg, excluding overseas DOM-TOM territories."""
+    ds = ogr.Open(str(shp_path))
+    if ds is None:
+        return None
+    layer = ds.GetLayer()
+    src_srs = layer.GetSpatialRef()
+    c_up = infer_country_code_from_path(shp_path, country_code)
+
+    srs_4326 = osr.SpatialReference()
+    srs_4326.ImportFromEPSG(4326)
+    srs_4326.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+
+    dst_srs = osr.SpatialReference()
+    dst_srs.ImportFromEPSG(target_epsg)
+    dst_srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+
+    to_4326 = None
+    from_4326_to_dst = None
+    if src_srs:
+        src_srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+        if not src_srs.IsSame(srs_4326):
+            to_4326 = osr.CoordinateTransformation(src_srs, srs_4326)
+    if target_epsg != 4326:
+        from_4326_to_dst = osr.CoordinateTransformation(srs_4326, dst_srs)
+
+    if attribute_filter:
+        layer.SetAttributeFilter(attribute_filter)
+
+    union_geom = ogr.Geometry(ogr.wkbMultiPolygon)
+    layer.ResetReading()
+    for feat in layer:
+        geom = feat.GetGeometryRef()
+        if not geom:
+            continue
+        g = geom.Clone()
+        if to_4326:
+            g.Transform(to_4326)
+        if is_overseas_territory_4326(g, c_up):
+            continue
+        if from_4326_to_dst:
+            g.Transform(from_4326_to_dst)
+        g_type = g.GetGeometryType() & ~ogr.wkb25Bit
+        if g_type == ogr.wkbPolygon:
+            union_geom.AddGeometry(g)
+        elif g_type == ogr.wkbMultiPolygon:
+            for i in range(g.GetGeometryCount()):
+                union_geom.AddGeometry(g.GetGeometryRef(i).Clone())
+
+    ds = None
+    if union_geom.IsEmpty():
+        return None
+
+    if make_valid:
+        valid_geom = union_geom.MakeValid()
+        try:
+            res = valid_geom.Buffer(0.0)
+            if res is not None and not res.IsEmpty():
+                return res
+        except Exception:
+            pass
+        return valid_geom
+    return union_geom
+
+
 def load_country_geometry(country_code: str, aux_dir: pathlib.Path = None) -> ogr.Geometry | None:
     """
     Load and union the country boundary polygon in EPSG:4326 from
-    auxiliary_files/shapefiles_nuts/{country}_nuts2.shp.
+    auxiliary_files/shapefiles_nuts/{country}_nuts2.shp (excluding overseas DOM-TOM).
     """
     c = country_code.upper()
     if aux_dir is None:
@@ -160,53 +267,14 @@ def load_country_geometry(country_code: str, aux_dir: pathlib.Path = None) -> og
         logging.error(f"Could not find NUTS2 shapefile for {c} in {shp_dir}")
         return None
 
-    ds = ogr.Open(str(shp_path))
-    if ds is None:
-        return None
-    layer = ds.GetLayer()
-    source_srs = layer.GetSpatialRef()
-
-    target_srs = osr.SpatialReference()
-    target_srs.ImportFromEPSG(4326)
-    target_srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-
-    transform = None
-    if source_srs and not source_srs.IsSame(target_srs):
-        source_srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-        transform = osr.CoordinateTransformation(source_srs, target_srs)
-
-    is_master = "NUTS_RG" in shp_path.name
-    if is_master:
-        layer.SetAttributeFilter(f"CNTR_CODE = '{c}'")
-
-    union_geom = ogr.Geometry(ogr.wkbMultiPolygon)
-
-    for feat in layer:
-        geom = feat.GetGeometryRef()
-        if not geom:
-            continue
-        g = geom.Clone()
-        if transform:
-            g.Transform(transform)
-        g_type = g.GetGeometryType() & ~ogr.wkb25Bit
-        if g_type == ogr.wkbPolygon:
-            union_geom.AddGeometry(g)
-        elif g_type == ogr.wkbMultiPolygon:
-            for i in range(g.GetGeometryCount()):
-                union_geom.AddGeometry(g.GetGeometryRef(i).Clone())
-
-    ds = None
-    if union_geom.IsEmpty():
-        return None
-
-    valid_geom = union_geom.MakeValid()
-    try:
-        res = valid_geom.Buffer(0.0)
-        if res is not None and not res.IsEmpty():
-            return res
-    except Exception:
-        pass
-    return valid_geom
+    attr_filter = f"CNTR_CODE = '{c}'" if "NUTS_RG" in shp_path.name else None
+    return load_shapefile_geometry_filtered(
+        shp_path,
+        target_epsg=4326,
+        country_code=c,
+        attribute_filter=attr_filter,
+        make_valid=True,
+    )
 
 
 # ==============================================================================
@@ -1209,6 +1277,7 @@ def process_orbit_stack_and_clip_python(
     aux_dir: pathlib.Path = None,
     overwrite: bool = False,
     filter_window: int = 7,
+    cleanup: bool = False,
 ) -> pathlib.Path:
     """
     Pure Python Stage 3:
@@ -1433,4 +1502,12 @@ def process_orbit_stack_and_clip_python(
 
     tmp_out.replace(out_tif)
     logging.info(f"[{track_name}] [Python Stage 3] Successfully created final SAR BigTIFF: {out_tif}")
+
+    if cleanup and out_tif.exists() and out_tif.stat().st_size > 100 * 1024 * 1024:
+        for temp_sub in ("slice_assembly", "wrapped"):
+            sub_dir = track_dir / temp_sub
+            if sub_dir.exists():
+                logging.info(f"[{track_name}] Cleaning up intermediate S1 directory: {sub_dir.name}")
+                shutil.rmtree(str(sub_dir), ignore_errors=True)
+
     return out_tif

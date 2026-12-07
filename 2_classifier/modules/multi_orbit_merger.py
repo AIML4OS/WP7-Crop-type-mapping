@@ -52,6 +52,57 @@ def get_crop_aggregation(country, learn_shp_path):
     return {}
 
 
+def apply_tiled_sieve_filter(
+    band_out,
+    cols: int,
+    rows: int,
+    threshold: int = 4,
+    connectedness: int = 8,
+    sieve_tile: int = 8192,
+    halo: int = 16,
+) -> None:
+    """Apply GDAL SieveFilter block-by-block with a halo buffer to keep RAM bounded on large countries."""
+    mem_drv = gdal.GetDriverByName('MEM')
+    dtype = band_out.DataType
+    for y0 in range(0, rows, sieve_tile):
+        h_in = min(sieve_tile, rows - y0)
+        ry0 = max(0, y0 - halo)
+        ry1 = min(rows, y0 + h_in + halo)
+        rh = ry1 - ry0
+        core_y0 = y0 - ry0
+        for x0 in range(0, cols, sieve_tile):
+            w_in = min(sieve_tile, cols - x0)
+            rx0 = max(0, x0 - halo)
+            rx1 = min(cols, x0 + w_in + halo)
+            rw = rx1 - rx0
+            core_x0 = x0 - rx0
+
+            blk = band_out.ReadAsArray(rx0, ry0, rw, rh)
+            if blk is None or not np.any(blk > 0):
+                continue
+
+            tile_ds = mem_drv.Create('', rw, rh, 1, dtype)
+            tile_band = tile_ds.GetRasterBand(1)
+            tile_band.SetNoDataValue(0)
+            tile_band.WriteArray(blk)
+            tile_band.FlushCache()
+
+            mask_ds = mem_drv.Create('', rw, rh, 1, gdal.GDT_Byte)
+            mask_band = mask_ds.GetRasterBand(1)
+            mask_band.WriteArray((blk > 0).astype(np.uint8))
+            mask_band.FlushCache()
+
+            gdal.SieveFilter(tile_band, mask_band, tile_band, threshold, connectedness, callback=None)
+            sieved_blk = tile_band.ReadAsArray()
+            sieved_core = sieved_blk[core_y0 : core_y0 + h_in, core_x0 : core_x0 + w_in]
+            band_out.WriteArray(sieved_core, x0, y0)
+
+            tile_band = None
+            tile_ds = None
+            mask_band = None
+            mask_ds = None
+
+
 # Discover tracks logic
 
 def get_masked_filenames(track_prefix: str, suffix: str) -> List[Tuple[str, str]]:
@@ -478,20 +529,8 @@ def run_merge_for_country(country: str, seg_mode: str = 'slic', suffix: str = ''
     ds_conf_out.FlushCache()
 
     # --- apply morphological sieve filter to remove tiny seam slivers without erasing small parcels ---
-    print("Applying masked Sieve Filter to remove 1-3 px orbit seam slivers while preserving all parcels and cropland mask...")
-    mem_drv = gdal.GetDriverByName('MEM')
-    mask_ds = mem_drv.Create('', cols, rows, 1, gdal.GDT_Byte)
-    mask_band = mask_ds.GetRasterBand(1)
-    for y in range(0, rows, tile_size):
-        ysize = min(tile_size, rows - y)
-        for x in range(0, cols, tile_size):
-            xsize = min(tile_size, cols - x)
-            blk = band_out.ReadAsArray(x, y, xsize, ysize)
-            mask_band.WriteArray((blk > 0).astype(np.uint8), x, y)
-    mask_band.FlushCache()
-    gdal.SieveFilter(band_out, mask_band, band_out, 4, 8, callback=None)
-    mask_band = None
-    mask_ds = None
+    print("Applying halo-tiled masked Sieve Filter to remove 1-3 px orbit seam slivers while preserving all parcels and cropland mask...")
+    apply_tiled_sieve_filter(band_out, cols, rows, threshold=4, connectedness=8, sieve_tile=8192, halo=16)
     ds_out.FlushCache()
     try:
         print("Building multi-scale pyramid overviews [2, 4, 8, 16, 32, 64]...")

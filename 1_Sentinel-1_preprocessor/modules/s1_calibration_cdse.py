@@ -199,38 +199,17 @@ CALIB_NODE = r'''  <node id="Calibration">
 SHAPEFILES_DIR = pathlib.Path(os.environ.get("AIML_AUX_DIR", AUX_DIR)) / "shapefiles_nuts"
 
 
-def load_shapefile_geometry_ogr(shp_path, target_epsg=4326):
-    """Loads all geometries from a shapefile, transforms them to the target EPSG code, and returns their union."""
-    driver = ogr.GetDriverByName('ESRI Shapefile')
-    ds = driver.Open(str(shp_path))
-    if not ds:
-        return None
-    layer = ds.GetLayer()
+def load_shapefile_geometry_ogr(shp_path, target_epsg=4326, country_code=None):
+    """Load shapefile geometries, excluding non-continental overseas territories, and return their union."""
+    try:
+        from .s1_python_processor import load_shapefile_geometry_filtered
+    except ImportError:
+        try:
+            from modules.s1_python_processor import load_shapefile_geometry_filtered
+        except ImportError:
+            from s1_python_processor import load_shapefile_geometry_filtered
 
-    src_srs = layer.GetSpatialRef()
-    dst_srs = osr.SpatialReference()
-    dst_srs.ImportFromEPSG(target_epsg)
-
-    coord_trans = None
-    if src_srs and not src_srs.IsSame(dst_srs):
-        dst_srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-        src_srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-        coord_trans = osr.CoordinateTransformation(src_srs, dst_srs)
-
-    union_geom = None
-    layer.ResetReading()
-    for feature in layer:
-        geom = feature.GetGeometryRef()
-        if geom:
-            cloned_geom = geom.Clone()
-            if coord_trans:
-                cloned_geom.Transform(coord_trans)
-            if union_geom is None:
-                union_geom = cloned_geom
-            else:
-                union_geom = union_geom.Union(cloned_geom)
-    ds = None
-    return union_geom
+    return load_shapefile_geometry_filtered(shp_path, target_epsg=target_epsg, country_code=country_code)
 
 
 def get_country_geometry(country_code: str):
@@ -251,7 +230,7 @@ def get_country_geometry(country_code: str):
             return None
 
     logging.info(f"Loading country geometry from {shp_path}...")
-    return load_shapefile_geometry_ogr(shp_path)
+    return load_shapefile_geometry_ogr(shp_path, country_code=country_code)
 
 
 # ================= LOGIC: CDSE AUTHENTICATION =================

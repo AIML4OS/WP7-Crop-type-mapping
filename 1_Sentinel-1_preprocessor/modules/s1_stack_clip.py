@@ -54,8 +54,16 @@ def extract_band_date(stem: str) -> datetime:
         return datetime.min
 
 
-def reproject_shapefile(src_shp, dst_shp, target_epsg=3857, force_src_epsg=None):
-    """Reprojects a shapefile to the target EPSG code."""
+def reproject_shapefile(src_shp, dst_shp, target_epsg=3857, force_src_epsg=None, country_code=None):
+    """Reprojects a shapefile to target_epsg, excluding non-continental overseas territories."""
+    try:
+        from .s1_python_processor import infer_country_code_from_path, is_overseas_territory_4326
+    except ImportError:
+        try:
+            from modules.s1_python_processor import infer_country_code_from_path, is_overseas_territory_4326
+        except ImportError:
+            from s1_python_processor import infer_country_code_from_path, is_overseas_territory_4326
+
     driver = ogr.GetDriverByName('ESRI Shapefile')
     src_ds = driver.Open(str(src_shp))
     if not src_ds:
@@ -72,11 +80,18 @@ def reproject_shapefile(src_shp, dst_shp, target_epsg=3857, force_src_epsg=None)
             print("Shapefile has no spatial reference. Cannot reproject.")
             return False
 
+    src_srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    srs_4326 = osr.SpatialReference()
+    srs_4326.ImportFromEPSG(4326)
+    srs_4326.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+
     target_srs = osr.SpatialReference()
     target_srs.ImportFromEPSG(target_epsg)
     target_srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
 
+    to_4326 = None if src_srs.IsSame(srs_4326) else osr.CoordinateTransformation(src_srs, srs_4326)
     transform = osr.CoordinateTransformation(src_srs, target_srs)
+    c_up = infer_country_code_from_path(src_shp, country_code)
 
     if Path(dst_shp).exists():
         driver.DeleteDataSource(str(dst_shp))
@@ -92,6 +107,11 @@ def reproject_shapefile(src_shp, dst_shp, target_epsg=3857, force_src_epsg=None)
     for feature in src_layer:
         geom = feature.GetGeometryRef()
         if geom:
+            geom_check = geom.Clone()
+            if to_4326:
+                geom_check.Transform(to_4326)
+            if is_overseas_territory_4326(geom_check, c_up):
+                continue
             geom.Transform(transform)
         new_feature = ogr.Feature(dst_layer.GetLayerDefn())
         new_feature.SetFrom(feature)
@@ -228,7 +248,7 @@ def stack_and_clip(track: str):
         # FIX: Force source EPSG for Ireland if the .prj is wrong
         force_epsg = 29902 if region == 'IE' else None
 
-        if not reproject_shapefile(shp_path, temp_shp, 3857, force_src_epsg=force_epsg):
+        if not reproject_shapefile(shp_path, temp_shp, 3857, force_src_epsg=force_epsg, country_code=region):
             print("    Error reprojecting shapefile. Skipping.")
             continue
 
@@ -285,6 +305,7 @@ def process_track(
     overwrite: bool = False,
     engine: str = "python",
     filter_window: int = 7,
+    cleanup: bool = False,
 ):
     """Programmatic API for single track stacking & clipping."""
     track_clean = track.replace("\\", "/")
@@ -298,6 +319,7 @@ def process_track(
             overwrite=overwrite,
             engine=engine,
             filter_window=filter_window,
+            cleanup=cleanup,
         )
     return stack_and_clip(track)
 
@@ -308,6 +330,7 @@ def process_orbit_stack_and_clip(
     overwrite: bool = False,
     engine: str = "python",
     filter_window: int = 7,
+    cleanup: bool = False,
 ):
     """Programmatic API for Stage 3 despeckling, NUTS2 clipping, and BigTIFF stacking."""
     c = country.upper()
@@ -335,6 +358,7 @@ def process_orbit_stack_and_clip(
             work_dir=pathlib.Path(WORKING_DIR),
             overwrite=overwrite,
             filter_window=filter_window,
+            cleanup=cleanup,
         )
     else:
         return stack_and_clip(track)
@@ -346,6 +370,7 @@ def main():
     parser.add_argument('--engine', choices=['python', 'snap', 'auto'], default='python', help="Processing engine: 'python' (pure Python, default) or 'snap' (ESA SNAP GPT).")
     parser.add_argument('--filter_window', type=int, default=7, help="Multi-temporal Quegan speckle filter window size (default: 7).")
     parser.add_argument('--overwrite', action='store_true', help="Force recreation of the final BigTIFF stack.")
+    parser.add_argument('--cleanup', action='store_true', help="Remove intermediate slice_assembly and wrapped directories after successful BigTIFF generation.")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(message)s')
@@ -357,6 +382,7 @@ def main():
             overwrite=args.overwrite,
             engine=args.engine,
             filter_window=args.filter_window,
+            cleanup=args.cleanup,
         )
 
 

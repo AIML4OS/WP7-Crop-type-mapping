@@ -35,7 +35,7 @@ Execution Examples:
   python run_s1_preprocessor.py --track PT/orbit_52 --source creodias --engine python -s 2024-10-15 -e 2025-09-15 --exclude_winter --stage A
 
   # 5. Pure Python Stage 3 (Full Radar Time-Series Stacking & Cropping):
-  python run_s1_preprocessor.py --track PT/orbit_52 --engine python --stage 3
+  python run_s1_preprocessor.py --track PT/orbit_52 --engine python --stage 3 --cleanup
 
   # 6. Legacy ESA SNAP GPT engine execution:
   python run_s1_preprocessor.py --track PT/orbit_52 --source cog --engine snap -s 2024-10-15 -e 2025-09-15 --exclude_winter --stage A
@@ -236,7 +236,8 @@ class Sentinel1Pipeline:
         engine: str = "python",
         filter_window: int = 7,
         threads: int = 4,
-        overwrite: bool = False
+        overwrite: bool = False,
+        cleanup: bool = False
     ):
         self.country = country.upper()
         self.orbit = orbit
@@ -245,6 +246,7 @@ class Sentinel1Pipeline:
         self.exclude_winter = exclude_winter
         self.threads = threads
         self.overwrite = overwrite
+        self.cleanup = cleanup
         self.source = detect_s1_source() if source == "auto" else source.lower()
         self.engine = engine.lower()
         self.filter_window = filter_window
@@ -405,6 +407,7 @@ class Sentinel1Pipeline:
                 overwrite=self.overwrite,
                 engine=self.engine,
                 filter_window=self.filter_window,
+                cleanup=self.cleanup,
             )
 
     def run_all(self):
@@ -603,6 +606,7 @@ Examples:
     parser.add_argument('--exclude_winter', action='store_true', help="Exclude winter dormancy period (December 1 to February 14) from processing (default: False)")
     parser.add_argument('--threads', type=int, default=4, help="Worker threads for parallel processing (default: 4)")
     parser.add_argument('--overwrite', action='store_true', help="Force re-processing of intermediate/final products")
+    parser.add_argument('--cleanup', action='store_true', help="Remove intermediate slice_assembly and wrapped directories after successful Stage 3 BigTIFF creation")
 
     args = parser.parse_args()
 
@@ -639,7 +643,8 @@ Examples:
         engine=args.engine,
         filter_window=args.filter_window,
         threads=args.threads,
-        overwrite=args.overwrite
+        overwrite=args.overwrite,
+        cleanup=args.cleanup
     )
 
     if args.stage is None:

@@ -9,12 +9,15 @@ standardizes crop labels, generates interior sampling points (representative poi
 balances class counts, and outputs ready-to-train samples.shp and priors.json for the classifier.
 
 Features:
-  - Fast-path SQL-based streaming extraction for massive national GeoPackages (e.g. Dutch BRP 2.3M parcels).
-  - Built-in 18-class agricultural mapping for the Netherlands (S1 + S2 + NISAR multi-sensor optimized).
+  - Fast-path SQL-based streaming extraction for massive national GeoPackages (e.g. Dutch BRP 2.3M parcels, French RPG 9.7M parcels).
+  - Built-in 18-class agricultural mapping for the Netherlands and 27-class mapping for Metropolitan France.
   - Adaptive negative buffering (10m -> 5m -> interior point) to eliminate boundary mixed pixels.
   - Generates synchronized samples.shp, samples_summary.csv, and priors.json.
 
 Usage examples:
+  # France (FR RPG 2025 dataset - 27 spatially stratified classes):
+  python tools/2_prepare_classification_samples.py -c FR --input auxiliary_files/shapefiles_samples/FR/lpis_2025_fr.gpkg --crop_col crop_code --min_area_ha 0.2 --negative_buffer_m 10.0
+
   # Netherlands (NL BRP 2026 dataset - 18 classes):
   python tools/2_prepare_classification_samples.py -c NL --input auxiliary_files/shapefiles_samples/NL/gewaspercelen_concept_2026.gpkg --crop_col gewas --max_samples_per_class 2000
 
@@ -62,6 +65,40 @@ NL_BRP_MAPPING = {
     "Spring Wheat": "gewas LIKE '%Tarwe, zomer%'",
     "Winter Barley": "gewas LIKE '%Gerst, winter%'",
     "Winter Wheat": "gewas LIKE '%Tarwe, winter%'"
+}
+
+# Standard 27-class agricultural taxonomy for Metropolitan France (IGN/ASP RPG 2025, North + South coverage)
+FR_RPG_MAPPING: Dict[str, List[str]] = {
+    "Alfalfa and Clover": ["LUZ", "MLG", "TRE", "MLC", "MLF", "SAI", "VES", "LOT"],
+    "Beans": ["FVL", "FVP", "FEV"],
+    "Durum Wheat": ["BDH", "BDP"],
+    "Fallow": ["JAC", "JNO"],
+    "Flax": ["LIF", "LIP", "LIH"],
+    "Grassland": ["PPH", "PTR", "SPH", "SPL"],
+    "Hemp": ["CHV"],
+    "Maize": ["MIS", "MID", "MIE"],
+    "Oats": ["AVH", "AVP"],
+    "Olives": ["OLI"],
+    "Orchards": ["VRG", "NOX", "PRU", "NOS", "CTG", "PVT", "CBT", "PWT", "AGR"],
+    "Peas": ["PPR", "PHI"],
+    "Potatoes": ["PTC"],
+    "Rapeseed": ["CZH", "CZP"],
+    "Rice": ["RIZ"],
+    "Rye": ["SGH", "SGP"],
+    "Sorghum": ["SOG"],
+    "Soybeans": ["SOJ"],
+    "Spring Barley": ["ORP"],
+    "Spring Wheat": ["BTP"],
+    "Sugar Beets": ["BTN"],
+    "Sunflower": ["TRN"],
+    "Triticale": ["TTH", "TTP"],
+    "Vegetables": [
+        "OIG", "CHU", "LBF", "CAR", "MLO", "FLA", "POT", "FLP", "MDI",
+        "AIL", "POR", "ART", "NVT", "TOM", "EPI", "CCN", "FRA", "CEL", "RDI", "PVP"
+    ],
+    "Vineyards": ["VRC"],
+    "Winter Barley": ["ORH"],
+    "Winter Wheat": ["BTH", "EPE"],
 }
 
 
@@ -137,6 +174,225 @@ def _extract_nl_brp_fast_path(
     return combined_gdf, priors
 
 
+def _allocate_spatial_grid_quota(cell_counts: "np.ndarray", target_n: int) -> "np.ndarray":
+    """
+    Allocates `target_n` samples across spatial grid cells proportionally using the
+    largest-remainder method while guaranteeing >= 1 sample for every cell with >= 5
+    parcels (when budget allows).
+    """
+    import numpy as np
+
+    total = int(np.sum(cell_counts))
+    k_cells = len(cell_counts)
+    if k_cells == 0 or target_n <= 0:
+        return np.zeros(k_cells, dtype=np.int64)
+    if target_n >= total:
+        return cell_counts.astype(np.int64)
+
+    ge5_mask = cell_counts >= 5
+    alloc = np.zeros(k_cells, dtype=np.int64)
+    if int(np.sum(ge5_mask)) <= target_n:
+        alloc[ge5_mask] = 1
+    else:
+        top_idx = np.argsort(-cell_counts)[:target_n]
+        alloc[top_idx] = 1
+        return alloc
+
+    rem = target_n - int(np.sum(alloc))
+    if rem <= 0:
+        return alloc
+
+    cap = cell_counts - alloc
+    desired_extra = np.maximum(0.0, target_n * (cell_counts / float(total)) - alloc)
+    desired_extra = np.where(cap > 0, desired_extra, 0.0)
+    weight_sum = float(np.sum(desired_extra))
+    weights = desired_extra / weight_sum if weight_sum > 0 else (cap / float(np.sum(cap)))
+
+    # Iterative proportional fill with largest-remainder rounding under cell capacity limits
+    while rem > 0:
+        open_mask = alloc < cell_counts
+        if not np.any(open_mask):
+            break
+        w_open = np.where(open_mask, weights, 0.0)
+        w_sum = float(np.sum(w_open))
+        if w_sum <= 0:
+            cap_open = np.where(open_mask, cell_counts - alloc, 0.0)
+            w_open = cap_open / float(np.sum(cap_open))
+        else:
+            w_open = w_open / w_sum
+
+        exact = rem * w_open
+        floored = np.minimum(cell_counts - alloc, np.floor(exact).astype(np.int64))
+        alloc += floored
+        rem = target_n - int(np.sum(alloc))
+        if rem <= 0:
+            break
+
+        if int(np.sum(floored)) == 0:
+            # Assign remaining units by descending fractional remainder (or remaining room)
+            remainders = np.where(alloc < cell_counts, exact - floored, -1.0)
+            order = np.argsort(-remainders)
+            for idx in order:
+                if rem <= 0:
+                    break
+                if alloc[idx] < cell_counts[idx]:
+                    alloc[idx] += 1
+                    rem -= 1
+            break
+
+    return alloc
+
+
+def _extract_fr_rpg_fast_path(
+    in_path: pathlib.Path,
+    target_total_samples: int = 90000,
+    min_samples_floor: int = 1200,
+    max_samples_cap: int = 36000,
+    min_area_ha: float = 0.2
+) -> Tuple[object, Dict[str, float]]:
+    """
+    High-performance spatially stratified sampler for Metropolitan France RPG GeoPackage.
+    Combines hybrid proportional-with-floor class quotas with 0.5° x 0.5° grid stratification
+    and true national acreage priors across ~9.7M parcels.
+    """
+    import sqlite3
+    import numpy as np
+    import pandas as pd
+    import geopandas as gpd
+    import pyogrio
+
+    logging.info(
+        f"Using spatially stratified FR RPG SQL extractor on {in_path.name} "
+        f"(target={target_total_samples}, floor={min_samples_floor}, cap={max_samples_cap}, min_area={min_area_ha} ha)"
+    )
+
+    con = sqlite3.connect(f"file:{in_path}?mode=ro", uri=True)
+    # Detect layer name cleanly (expected 'rpg_2025_fr')
+    layers = [r[0] for r in con.execute("SELECT table_name FROM gpkg_contents WHERE data_type='features'").fetchall()]
+    layer_name = "rpg_2025_fr" if "rpg_2025_fr" in layers else layers[0]
+
+    # Single indexed scan of all RPG code counts & physical areas
+    rows = con.execute(
+        f"SELECT crop_code, "
+        f"SUM(CASE WHEN area_ha >= ? THEN 1 ELSE 0 END) AS valid_cnt, "
+        f"SUM(area_ha) AS total_area_ha "
+        f"FROM \"{layer_name}\" "
+        f"GROUP BY crop_code",
+        (float(min_area_ha),)
+    ).fetchall()
+    code_stats = {str(r[0]): (int(r[1] or 0), float(r[2] or 0.0)) for r in rows}
+
+    class_stats: Dict[str, Tuple[int, float]] = {}
+    for cname, codes in sorted(FR_RPG_MAPPING.items()):
+        v_cnt = sum(code_stats.get(c, (0, 0.0))[0] for c in codes)
+        a_ha = sum(code_stats.get(c, (0, 0.0))[1] for c in codes)
+        if v_cnt > 0:
+            class_stats[cname] = (v_cnt, a_ha)
+        else:
+            logging.warning(f"  [{cname}]: 0 valid parcels >= {min_area_ha} ha found.")
+
+    if not class_stats:
+        con.close()
+        raise RuntimeError(f"No matching FR RPG parcels found in {in_path}!")
+
+    total_valid_cnt = sum(v[0] for v in class_stats.values())
+    total_mapped_area_ha = sum(v[1] for v in class_stats.values())
+    all_uaa_ha = sum(v[1] for v in code_stats.values())
+    coverage_pct = 100.0 * total_mapped_area_ha / max(all_uaa_ha, 1e-6)
+    logging.info(
+        f"  Mapped {len(class_stats)} FR classes covering {total_mapped_area_ha:,.1f} / "
+        f"{all_uaa_ha:,.1f} ha ({coverage_pct:.2f}% of Metropolitan RPG area)."
+    )
+
+    rng = np.random.default_rng(42)
+    collected_gdfs = []
+    fid_chunk_size = 5000
+
+    for cname in sorted(class_stats.keys()):
+        v_cnt, a_ha = class_stats[cname]
+        codes = FR_RPG_MAPPING[cname]
+        placeholders = ",".join("?" for _ in codes)
+        meta_rows = con.execute(
+            f"SELECT fid, lon, lat FROM \"{layer_name}\" "
+            f"WHERE crop_code IN ({placeholders}) AND area_ha >= ?",
+            (*codes, float(min_area_ha))
+        ).fetchall()
+
+        fids_arr = np.fromiter((r[0] for r in meta_rows), dtype=np.int64, count=len(meta_rows))
+        lons_arr = np.fromiter((r[1] for r in meta_rows), dtype=np.float32, count=len(meta_rows))
+        lats_arr = np.fromiter((r[2] for r in meta_rows), dtype=np.float32, count=len(meta_rows))
+
+        # Group into 0.5° x 0.5° lat/lon cells for balanced North-South & West-East sampling
+        cell_keys = (
+            np.floor(lats_arr.astype(np.float64) * 2.0).astype(np.int64) * 10000
+            + np.floor(lons_arr.astype(np.float64) * 2.0).astype(np.int64)
+        )
+        order = np.argsort(cell_keys, kind="mergesort")
+        sorted_cells = cell_keys[order]
+        sorted_fids = fids_arr[order]
+        unique_cells, start_idx, cell_counts = np.unique(
+            sorted_cells, return_index=True, return_counts=True
+        )
+
+        # Scale class floor by spatial footprint so localized classes (e.g. Rice, Olives)
+        # do not distort per-orbit Bayesian priors, while preserving >=220 training samples per class.
+        raw_quota = int(round(target_total_samples * (v_cnt / float(total_valid_cnt))))
+        eff_orbits = max(1.0, min(6.0, len(unique_cells) / 55.0))
+        adaptive_floor = int(round(220.0 * eff_orbits))
+        adaptive_floor = min(adaptive_floor, max(220, int(round(v_cnt * 0.12))))
+        floor_c = min(v_cnt, min(min_samples_floor, adaptive_floor))
+        target_n = max(floor_c, min(max_samples_cap, raw_quota))
+
+        quotas = _allocate_spatial_grid_quota(cell_counts, target_n)
+        chosen_parts = []
+        for c_i, q in enumerate(quotas):
+            if q <= 0:
+                continue
+            s = start_idx[c_i]
+            e = s + cell_counts[c_i]
+            pool = sorted_fids[s:e]
+            if q >= len(pool):
+                chosen_parts.append(pool)
+            else:
+                chosen_parts.append(rng.choice(pool, size=int(q), replace=False))
+
+        selected_fids = np.sort(np.concatenate(chosen_parts)) if chosen_parts else np.empty(0, dtype=np.int64)
+
+        # Fetch geometries ONLY for selected FIDs in safe chunks
+        cls_gdfs = []
+        for i in range(0, len(selected_fids), fid_chunk_size):
+            fid_list = ",".join(str(int(x)) for x in selected_fids[i:i + fid_chunk_size])
+            sql = f"SELECT crop_code, geom FROM \"{layer_name}\" WHERE fid IN ({fid_list})"
+            sub_gdf = pyogrio.read_dataframe(str(in_path), sql=sql)
+            if sub_gdf is not None and len(sub_gdf) > 0:
+                cls_gdfs.append(sub_gdf)
+
+        if cls_gdfs:
+            gdf_crop = pd.concat(cls_gdfs, ignore_index=True)
+            gdf_crop = gpd.GeoDataFrame(gdf_crop, geometry="geometry", crs=cls_gdfs[0].crs)
+            gdf_crop["standard_crop"] = cname
+            collected_gdfs.append(gdf_crop)
+            logging.info(
+                f"  [{cname:<20}]: valid={v_cnt:>9,} | cells={len(unique_cells):>3} | "
+                f"sampled={len(gdf_crop):>5,} | UAA={a_ha:>10,.1f} ha ({100.0 * a_ha / total_mapped_area_ha:5.2f}%)"
+            )
+
+    con.close()
+
+    if not collected_gdfs:
+        raise RuntimeError("No parcels were extracted from FR RPG GeoPackage!")
+
+    combined_gdf = pd.concat(collected_gdfs, ignore_index=True)
+    combined_gdf = gpd.GeoDataFrame(combined_gdf, geometry="geometry", crs=collected_gdfs[0].crs)
+
+    # True national physical acreage priors in alphabetical order matching crop_id 1..K
+    priors = {
+        cname.lower(): round(class_stats[cname][1] / total_mapped_area_ha, 6)
+        for cname in sorted(class_stats.keys())
+    }
+    return combined_gdf, priors
+
+
 def prepare_samples(
     country: str,
     input_vector_path: str,
@@ -169,11 +425,16 @@ def prepare_samples(
     out_shp_path = out_folder / "samples.shp"
     out_priors_path = out_folder / "priors.json"
 
-    # Fast-path for Netherlands BRP GeoPackage
+    # Fast-path for Netherlands BRP GeoPackage or France RPG GeoPackage
     if country == "NL" and in_path.suffix.lower() == ".gpkg" and not mapping_json_path:
         balanced_gdf, auto_priors = _extract_nl_brp_fast_path(
             in_path=in_path,
             max_samples_per_class=max_samples_per_class,
+            min_area_ha=min_area_ha
+        )
+    elif country == "FR" and in_path.suffix.lower() == ".gpkg" and not mapping_json_path:
+        balanced_gdf, auto_priors = _extract_fr_rpg_fast_path(
+            in_path=in_path,
             min_area_ha=min_area_ha
         )
     else:
@@ -231,7 +492,10 @@ def prepare_samples(
 
     # 6. Generate interior point geometry with negative buffer to avoid boundary contamination
     logging.info(f"Generating interior sampling points ({sampling_method}, negative buffer = {negative_buffer_m}m)...")
-    metric_gdf = balanced_gdf.to_crs(epsg=3857)
+    if balanced_gdf.crs and balanced_gdf.crs.to_epsg() == 3857:
+        metric_gdf = balanced_gdf
+    else:
+        metric_gdf = balanced_gdf.to_crs(epsg=3857)
     if negative_buffer_m > 0:
         buffered_geoms = metric_gdf.geometry.buffer(-negative_buffer_m)
         collapsed = buffered_geoms.is_empty
@@ -275,11 +539,18 @@ def prepare_samples(
     summary_df = summary_df[['crop_id', 'crop_name', 'sample_count']].sort_values('crop_id')
     summary_df.to_csv(str(csv_summary), index=False)
 
-    # Export synchronized priors.json
+    # Export synchronized priors.json (preserve national acreage auto_priors when provided)
     priors_dict = {}
     total_pts = len(pts_gdf)
+    use_auto_priors = bool(
+        auto_priors and all(row['crop_name'].lower() in auto_priors for _, row in summary_df.iterrows())
+    )
     for _, row in summary_df.iterrows():
-        priors_dict[row['crop_name'].lower()] = round(row['sample_count'] / total_pts, 4)
+        key = row['crop_name'].lower()
+        if use_auto_priors:
+            priors_dict[key] = round(float(auto_priors[key]), 6)
+        else:
+            priors_dict[key] = round(row['sample_count'] / total_pts, 4)
 
     with open(out_priors_path, 'w', encoding='utf-8') as pf:
         json.dump(priors_dict, pf, indent=2)
@@ -290,9 +561,9 @@ def prepare_samples(
     logging.info(f" Summary saved to:   {csv_summary}")
     logging.info(f" Priors saved to:    {out_priors_path}")
     logging.info(f"=======================================================")
-    logging.info("\nCrop Class Distribution (Variant A - 18 classes):")
+    logging.info(f"\nCrop Class Distribution ({country} - {len(sorted_unique_crops)} classes):")
     for _, row in summary_df.iterrows():
-        logging.info(f"  [ID {int(row['crop_id']):02d}] {row['crop_name']}: {row['sample_count']} samples ({priors_dict[row['crop_name'].lower()]*100:.2f}%)")
+        logging.info(f"  [ID {int(row['crop_id']):02d}] {row['crop_name']}: {row['sample_count']} samples (prior={priors_dict[row['crop_name'].lower()]*100:.2f}%)")
 
 
 def main():

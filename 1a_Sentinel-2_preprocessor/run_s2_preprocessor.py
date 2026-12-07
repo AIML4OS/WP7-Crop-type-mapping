@@ -91,15 +91,18 @@ DEFAULT_DOYS = [80, 105, 119, 132, 146, 161, 175, 189, 203, 217, 231, 252, 273, 
 
 REGIONAL_DOYS = {
     'CONTINENTAL_CENTRAL': [80, 105, 119, 132, 146, 161, 175, 189, 203, 217, 231, 252, 273, 287],
+    'TRANSITIONAL_FR': [55, 70, 85, 105, 119, 132, 146, 161, 175, 189, 203, 217, 231, 252, 273, 287],
     'MEDITERRANEAN': [45, 65, 85, 105, 120, 135, 150, 165, 180, 200, 220, 240, 260, 280],
     'NORTHERN': [105, 120, 135, 150, 165, 180, 195, 210, 225, 240, 255, 270, 285, 300]
 }
 
 
 def get_regional_doys_for_country(country_code: str) -> List[int]:
-    """Returns optimal 14-date phenological DOY sequence for specified country."""
+    """Returns optimal phenological DOY sequence for specified country."""
     c = country_code.upper()
-    if c in {'PT', 'ES', 'IT', 'EL', 'GR', 'CY', 'MT', 'HR', 'AL', 'TR', 'ME', 'MK'}:
+    if c == 'FR':
+        return REGIONAL_DOYS['TRANSITIONAL_FR']
+    elif c in {'PT', 'ES', 'IT', 'EL', 'GR', 'CY', 'MT', 'HR', 'AL', 'TR', 'ME', 'MK'}:
         return REGIONAL_DOYS['MEDITERRANEAN']
     elif c in {'SE', 'FI', 'EE', 'LT', 'LV', 'NO', 'IS'}:
         return REGIONAL_DOYS['NORTHERN']
