@@ -900,7 +900,7 @@ def process_orbit_creodias_s2(
     else:
         shared_s2 = BASE_DIR / country_code / "S2"
         orbit_s2 = BASE_DIR / track_name / "S2"
-        dest_track_s2 = shared_s2 if shared_s2.exists() else orbit_s2
+        dest_track_s2 = orbit_s2 if (orbit_s2.exists() and not shared_s2.exists()) else shared_s2
     dest_track_s2.mkdir(parents=True, exist_ok=True)
 
     orbit_geom = get_s1_orbit_extent_geometry(country_code, orbit_num, target_epsg=4326)
