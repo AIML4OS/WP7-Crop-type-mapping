@@ -379,7 +379,13 @@ def _query_s1_orbit_swath_from_cdse(country_geom_4326: ogr.Geometry, orbit_num: 
                         for i in range(g.GetGeometryCount()):
                             swath_union.AddGeometry(g.GetGeometryRef(i).Clone())
         if not swath_union.IsEmpty():
-            return swath_union.MakeValid().Buffer(0.0)
+            # Union overlapping repeat cycles instead of MakeValid().Buffer(0.0),
+            # which XORs overlapping MultiPolygon parts into sliver holes.
+            unioned = swath_union.UnaryUnion()
+            if unioned is None or unioned.IsEmpty():
+                unioned = swath_union.UnionCascaded()
+            if unioned is not None and not unioned.IsEmpty():
+                return unioned.MakeValid()
     except Exception:
         pass
     return None
