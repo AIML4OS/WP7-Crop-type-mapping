@@ -11,6 +11,7 @@ import zipfile
 import json
 import time
 import threading
+from typing import Optional
 from collections import defaultdict
 from osgeo import ogr, osr
 import os
@@ -251,13 +252,25 @@ class CDSETokenManager:
             "password": self.password,
             "grant_type": "password",
         }
-        res = requests.post(token_url, data=data, timeout=30)
-        if res.status_code == 200:
-            self.token = res.json()["access_token"]
-            self.token_fetch_time = time.time()
-            return self.token
-        else:
-            raise Exception(f"Failed to authenticate with CDSE Keycloak: {res.status_code} - {res.text}")
+        last_exc = None
+        for attempt in range(3):
+            try:
+                res = requests.post(token_url, data=data, timeout=45)
+                if res.status_code == 200:
+                    self.token = res.json()["access_token"]
+                    self.token_fetch_time = time.time()
+                    return self.token
+                last_exc = Exception(f"HTTP {res.status_code} - {res.text}")
+                if res.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                    time.sleep(2.0 * (attempt + 1))
+                    continue
+                raise Exception(f"Failed to authenticate with CDSE Keycloak: {res.status_code} - {res.text}")
+            except requests.RequestException as exc:
+                last_exc = exc
+                logging.warning(f"CDSE Keycloak token timeout/error (attempt {attempt + 1}/3): {exc}")
+                if attempt < 2:
+                    time.sleep(2.0 * (attempt + 1))
+        raise Exception(f"Failed to authenticate with CDSE Keycloak after 3 attempts: {last_exc}")
 
     def get_headers(self, force_refresh=False):
         with self._lock:
@@ -268,44 +281,156 @@ class CDSETokenManager:
             return {"Authorization": f"Bearer {self.token}"}
 
 
+def _geometry_to_bbox_wkt(geom: ogr.Geometry) -> str:
+    """Build compact 4-corner WGS84 envelope WKT to avoid CDSE WAF URL length rejections."""
+    min_lon, max_lon, min_lat, max_lat = geom.GetEnvelope()
+    return (
+        f"POLYGON(({min_lon:.4f} {min_lat:.4f},{max_lon:.4f} {min_lat:.4f},"
+        f"{max_lon:.4f} {max_lat:.4f},{min_lon:.4f} {max_lat:.4f},{min_lon:.4f} {min_lat:.4f}))"
+    )
+
+
+def _odata_query_all(token_manager, filter_str: str, expand: str = "Attributes", top: int = 1000) -> list:
+    """Execute a paginated CDSE OData query with auth refresh and transient retry handling."""
+    search_url = "https://catalogue.dataspace.copernicus.eu/odata/v1/Products"
+    next_url = search_url
+    params = {"$filter": filter_str, "$top": top}
+    if expand:
+        params["$expand"] = expand
+
+    all_items = []
+    use_auth = False
+    while next_url:
+        req_params = params if next_url == search_url else None
+        last_res = None
+        for attempt in range(3):
+            try:
+                headers = token_manager.get_headers(force_refresh=(attempt > 0 and last_res is not None and last_res.status_code == 401)) if use_auth else {}
+                res = requests.get(next_url, headers=headers, params=req_params, timeout=45)
+                last_res = res
+                if res.status_code in (401, 403) and not use_auth and token_manager is not None:
+                    use_auth = True
+                    continue
+                if res.status_code == 401:
+                    continue
+                if res.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                    time.sleep(2.0 * (attempt + 1))
+                    continue
+                break
+            except Exception as exc:
+                logging.warning(f"CDSE OData request error (attempt {attempt + 1}/3): {exc}")
+                if attempt < 2:
+                    time.sleep(2.0 * (attempt + 1))
+                else:
+                    return all_items
+
+        if last_res is None or last_res.status_code != 200:
+            code = last_res.status_code if last_res is not None else "N/A"
+            body = last_res.text[:400] if last_res is not None else ""
+            logging.error(f"CDSE OData query failed: {code} - {body}")
+            break
+
+        payload = last_res.json()
+        all_items.extend(payload.get("value", []))
+        next_url = payload.get("@odata.nextLink")
+    return all_items
+
+
+def _parse_product_footprint(product: dict) -> Optional[ogr.Geometry]:
+    """Extract an OGR polygon geometry from GeoFootprint or Footprint WKT if present."""
+    geo_fp = product.get("GeoFootprint")
+    if geo_fp:
+        try:
+            fp_dict = geo_fp.get("geometry", geo_fp) if isinstance(geo_fp, dict) else geo_fp
+            return ogr.CreateGeometryFromJson(json.dumps(fp_dict) if isinstance(fp_dict, dict) else str(fp_dict))
+        except Exception:
+            pass
+    fp_str = product.get("Footprint", "") or ""
+    if "POLYGON" in fp_str:
+        try:
+            return ogr.CreateGeometryFromWkt(fp_str.split(";", 1)[-1].rstrip("'"))
+        except Exception:
+            pass
+    return None
+
+
+def _is_eodata_accessible(probe_path: str = "/eodata/Sentinel-1/SAR/IW_GRDH_1S", timeout_s: float = 8.0) -> bool:
+    """Non-blocking check whether local /eodata FUSE mount responds within timeout_s."""
+    res = [False]
+    def _probe():
+        try:
+            res[0] = pathlib.Path(probe_path).is_dir()
+        except Exception:
+            res[0] = False
+    t = threading.Thread(target=_probe, daemon=True)
+    t.start()
+    t.join(timeout=timeout_s)
+    return res[0] if not t.is_alive() else False
+
+
 # ================= LOGIC: DOWNLOADER =================
 
 def download_product(token_manager, product_id, dest_zip_path):
     download_url = f"https://catalogue.dataspace.copernicus.eu/odata/v1/Products({product_id})/$value"
-    headers = token_manager.get_headers()
-    
-    for attempt in range(2):
-        res = requests.get(download_url, headers=headers, allow_redirects=False)
+    part_path = dest_zip_path.with_suffix(dest_zip_path.suffix + ".part")
+
+    for attempt in range(3):
+        headers = token_manager.get_headers(force_refresh=(attempt > 0))
+        res = requests.get(download_url, headers=headers, allow_redirects=False, stream=True, timeout=(30, 300))
         if res.status_code == 401:
+            res.close()
             logging.info("Token expired during download start. Refreshing...")
-            headers = token_manager.get_headers(force_refresh=True)
             continue
-            
+
         if res.status_code in [301, 302, 303, 307, 308]:
             redirect_url = res.headers["Location"]
-            res = requests.get(redirect_url, headers=headers, stream=True)
-            
+            res.close()
+            res = requests.get(redirect_url, headers=headers, stream=True, timeout=(30, 300))
+            if res.status_code == 401:
+                res.close()
+                headers = token_manager.get_headers(force_refresh=True)
+                res = requests.get(redirect_url, headers=headers, stream=True, timeout=(30, 300))
+
+        if res.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+            res.close()
+            time.sleep(3.0 * (attempt + 1))
+            continue
+
         res.raise_for_status()
-        break
-    else:
-        raise Exception(f"Failed to start download: {res.status_code}")
-        
-    total_size = int(res.headers.get('content-length', 0))
-    chunk_size = 1024 * 1024 # 1MB chunks
-    downloaded = 0
-    
-    logging.info(f"Downloading product {product_id} to {dest_zip_path.name} ({total_size / (1024*1024):.1f} MB)...")
-    with open(dest_zip_path, 'wb') as f:
-        for chunk in res.iter_content(chunk_size=chunk_size):
-            if chunk:
-                f.write(chunk)
-                downloaded += len(chunk)
-                if total_size:
-                    percent = int(100 * downloaded / total_size)
-                    sys.stdout.write(f"\r    Download progress: {percent}% ({downloaded / (1024*1024):.1f}/{total_size / (1024*1024):.1f} MB)")
-                    sys.stdout.flush()
-    sys.stdout.write("\n")
-    logging.info("Download completed.")
+        total_size = int(res.headers.get('content-length', 0))
+        chunk_size = 1024 * 1024  # 1MB chunks
+        downloaded = 0
+
+        logging.info(f"Downloading product {product_id} to {dest_zip_path.name} ({total_size / (1024*1024):.1f} MB)...")
+        try:
+            with open(part_path, 'wb') as f:
+                for chunk in res.iter_content(chunk_size=chunk_size):
+                    if chunk:
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        if total_size:
+                            percent = int(100 * downloaded / total_size)
+                            sys.stdout.write(f"\r    Download progress: {percent}% ({downloaded / (1024*1024):.1f}/{total_size / (1024*1024):.1f} MB)")
+                            sys.stdout.flush()
+            sys.stdout.write("\n")
+            if total_size > 0 and downloaded < total_size * 0.99:
+                raise IOError(f"Incomplete download ({downloaded}/{total_size} bytes)")
+            part_path.replace(dest_zip_path)
+            logging.info("Download completed.")
+            return
+        except Exception as dl_exc:
+            sys.stdout.write("\n")
+            if part_path.exists():
+                try:
+                    part_path.unlink()
+                except Exception:
+                    pass
+            if attempt < 2:
+                logging.warning(f"Download retry ({attempt + 1}/3) for {product_id}: {dl_exc}")
+                time.sleep(3.0 * (attempt + 1))
+            else:
+                raise
+    raise Exception(f"Failed to download product {product_id} after 3 attempts")
 
 
 def extract_zip(zip_path, extract_dir):
@@ -391,8 +516,7 @@ class CDSECountryOrbitOptimizer:
     def discover_and_optimize(self, start_date: datetime.date, search_days=12, country_code=None, min_coverage_pct=0.005):
         logging.info(f"Starting CDSE orbit discovery for a {search_days}-day window starting from {start_date}...")
         
-        simplified_geom = self.country_geom.Simplify(0.05)
-        wkt_geom = simplified_geom.ExportToWkt()
+        bbox_wkt = _geometry_to_bbox_wkt(self.country_geom)
         end_date = start_date + datetime.timedelta(days=search_days)
 
         filter_str = (
@@ -401,27 +525,14 @@ class CDSECountryOrbitOptimizer:
             "and not contains(Name, '_COG.SAFE') "
             f"and ContentDate/Start ge {start_date.isoformat()}T00:00:00.000Z "
             f"and ContentDate/Start le {end_date.isoformat()}T23:59:59.999Z "
-            f"and OData.CSC.Intersects(area=geography'SRID=4326;{wkt_geom}')"
+            f"and OData.CSC.Intersects(area=geography'SRID=4326;{bbox_wkt}')"
         )
 
-        search_url = "https://catalogue.dataspace.copernicus.eu/odata/v1/Products"
-        params = {
-            "$filter": filter_str,
-            "$expand": "Attributes",
-            "$top": 1000
-        }
-
-        headers = self.token_manager.get_headers()
-        res = requests.get(search_url, headers=headers, params=params)
-        if res.status_code == 401:
-            headers = self.token_manager.get_headers(force_refresh=True)
-            res = requests.get(search_url, headers=headers, params=params)
-
-        if res.status_code != 200:
-            logging.error(f"CDSE Orbit Discovery failed: {res.status_code} - {res.text}")
+        products = _odata_query_all(self.token_manager, filter_str, expand="Attributes", top=1000)
+        if not products:
+            logging.error("CDSE Orbit Discovery returned 0 products.")
             return [], None
 
-        products = res.json().get("value", [])
         logging.info(f"Discovered {len(products)} candidate scenes in CDSE.")
 
         discovered_asc = defaultdict(list)
@@ -582,8 +693,7 @@ class CDSESentinel1Finder:
                                working_dir: pathlib.Path = None, country_code: str = None,
                                pass_direction: str = None, exclude_winter: bool = False):
         """Query CDSE for S1 products matching spatial bounds and download them locally on-demand."""
-        simplified_geom = target_geom.Simplify(0.05)
-        wkt_geom = simplified_geom.ExportToWkt()
+        bbox_wkt = _geometry_to_bbox_wkt(target_geom)
 
         filter_str = (
             "Collection/Name eq 'SENTINEL-1' "
@@ -591,32 +701,29 @@ class CDSESentinel1Finder:
             "and not contains(Name, '_COG.SAFE') "
             f"and ContentDate/Start ge {start_date.isoformat()}T00:00:00.000Z "
             f"and ContentDate/Start le {end_date.isoformat()}T23:59:59.999Z "
-            f"and OData.CSC.Intersects(area=geography'SRID=4326;{wkt_geom}') "
+            f"and OData.CSC.Intersects(area=geography'SRID=4326;{bbox_wkt}') "
             f"and Attributes/OData.CSC.IntegerAttribute/any(att:att/Name eq 'relativeOrbitNumber' and att/Value eq {orbit_num})"
         )
         if pass_direction:
             filter_str += f" and Attributes/OData.CSC.StringAttribute/any(att:att/Name eq 'orbitDirection' and att/Value eq '{pass_direction}')"
 
-        search_url = "https://catalogue.dataspace.copernicus.eu/odata/v1/Products"
-        params = {
-            "$filter": filter_str,
-            "$expand": "Attributes",
-            "$top": 1000
-        }
-
         logging.info(f"Querying CDSE for products of orbit {orbit_num}...")
-        headers = self.token_manager.get_headers()
-        res = requests.get(search_url, headers=headers, params=params)
-        if res.status_code == 401:
-            headers = self.token_manager.get_headers(force_refresh=True)
-            res = requests.get(search_url, headers=headers, params=params)
+        raw_products = _odata_query_all(self.token_manager, filter_str, expand="Attributes", top=1000)
 
-        if res.status_code != 200:
-            logging.error(f"CDSE Product query failed: {res.status_code} - {res.text}")
+        # Precisely filter bounding-box candidates against exact country/AOI polygon
+        products = []
+        for p in raw_products:
+            fp_geom = _parse_product_footprint(p)
+            if fp_geom is not None and not fp_geom.Intersects(target_geom):
+                continue
+            products.append(p)
+        logging.info(f"Found {len(products)} intersecting products in CDSE for orbit {orbit_num} (from {len(raw_products)} bbox candidates).")
+        if not products:
             return
 
-        products = res.json().get("value", [])
-        logging.info(f"Found {len(products)} products in CDSE for orbit {orbit_num}.")
+        eodata_available = _is_eodata_accessible()
+        if not eodata_available:
+            logging.info("Local /eodata mount unavailable; downloading Sentinel-1 scenes directly from CDSE.")
 
         # Group products by acquisition date (UTC date) and compute reference coverage
         date_groups = defaultdict(list)
@@ -723,13 +830,14 @@ class CDSESentinel1Finder:
                 else:
                     safe_folder_name = p_name + ".SAFE"
 
-                # CDSE / CreoDIAS local /eodata fast-path: if running inside CDSE cloud with /eodata mounted,
-                # read directly from /eodata instead of downloading over HTTP
-                eodata_cand_dirs = [
-                    pathlib.Path(f"/eodata/Sentinel-1/SAR/IW_GRDH_1S/{prod_date.year:04d}/{prod_date.month:02d}/{prod_date.day:02d}") / safe_folder_name,
-                    pathlib.Path(f"/eodata/Sentinel-1/SAR/IW_GRDH_1S-COG/{prod_date.year:04d}/{prod_date.month:02d}/{prod_date.day:02d}") / safe_folder_name.replace(".SAFE", "_COG.SAFE"),
-                ]
-                eodata_hit = next((ep for ep in eodata_cand_dirs if _is_valid_eodata_safe(ep)), None)
+                # CDSE / CreoDIAS local /eodata fast-path: only probe when /eodata is responsive
+                eodata_hit = None
+                if eodata_available:
+                    eodata_cand_dirs = [
+                        pathlib.Path(f"/eodata/Sentinel-1/SAR/IW_GRDH_1S/{prod_date.year:04d}/{prod_date.month:02d}/{prod_date.day:02d}") / safe_folder_name,
+                        pathlib.Path(f"/eodata/Sentinel-1/SAR/IW_GRDH_1S-COG/{prod_date.year:04d}/{prod_date.month:02d}/{prod_date.day:02d}") / safe_folder_name.replace(".SAFE", "_COG.SAFE"),
+                    ]
+                    eodata_hit = next((ep for ep in eodata_cand_dirs if _is_valid_eodata_safe(ep)), None)
                 if eodata_hit is not None:
                     logging.info(f"Using mounted CDSE /eodata SAFE folder directly: {eodata_hit}")
                     local_safe_paths.append(eodata_hit)

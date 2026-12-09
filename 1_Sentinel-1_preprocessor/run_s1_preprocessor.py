@@ -51,6 +51,7 @@ import os
 import pathlib
 import re
 import sys
+import threading
 from pathlib import Path
 from typing import Optional, List, Dict
 
@@ -150,10 +151,22 @@ def safe_exists(p) -> bool:
         return False
 
 
-def safe_is_dir(p) -> bool:
-    """Safely check if path is a directory, catching OSError (including Errno 5 / EIO on FUSE/s3fs mounts)."""
+def safe_is_dir(p, fuse_timeout_s: float = 3.0) -> bool:
+    """Safely check if path is a directory, with non-blocking timeout on /eodata FUSE mounts."""
     if p is None:
         return False
+    p_str = str(p)
+    if p_str.startswith("/eodata"):
+        res = [False]
+        def _probe():
+            try:
+                res[0] = Path(p).is_dir()
+            except Exception:
+                res[0] = False
+        t = threading.Thread(target=_probe, daemon=True)
+        t.start()
+        t.join(timeout=fuse_timeout_s)
+        return res[0] if not t.is_alive() else False
     try:
         return Path(p).is_dir()
     except OSError:
