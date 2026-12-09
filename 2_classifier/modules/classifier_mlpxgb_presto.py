@@ -40,7 +40,7 @@ import threading
 import queue
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Optional, List, Dict, Tuple
+from typing import Optional, List, Dict, Tuple, Union
 
 # Add classifier directory and project root to sys.path to allow importing single_file_presto
 classifier_dir = str(Path(__file__).resolve().parent)
@@ -53,7 +53,8 @@ import numpy as np
 import pandas as pd
 import geopandas as gpd
 from osgeo import gdal, ogr, osr, gdalconst
-from sklearn.metrics import confusion_matrix, precision_recall_fscore_support
+from sklearn.metrics import confusion_matrix, precision_recall_fscore_support, log_loss, accuracy_score, f1_score
+from sklearn.model_selection import StratifiedShuffleSplit, StratifiedGroupKFold
 from sklearn.preprocessing import StandardScaler, LabelEncoder
 from sklearn.pipeline import make_pipeline
 from sklearn.utils import resample
@@ -61,6 +62,13 @@ from sklearn.impute import SimpleImputer
 import joblib
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+
+try:
+    from scipy.optimize import minimize
+    HAS_SCIPY_OPTIMIZE = True
+except ImportError:
+    minimize = None
+    HAS_SCIPY_OPTIMIZE = False
 
 # PyTorch
 try:
@@ -865,6 +873,81 @@ def _clean_label_noise(X: np.ndarray, y: np.ndarray, classes: np.ndarray, prune_
 # 2. UNIFIED MLP + XGBOOST FUSION ENSEMBLE CLASSIFIER
 # =====================================================================
 
+def _parse_mlp_weight(value) -> Union[str, float]:
+    """Parse --mlp_weight argument ('auto' or a float in [0.0, 1.0])."""
+    if isinstance(value, str) and value.strip().lower() == 'auto':
+        return 'auto'
+    try:
+        w = float(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(
+            f"Invalid --mlp_weight '{value}': expected 'auto' or a float in [0.0, 1.0]."
+        )
+    if not math.isfinite(w) or w < 0.0 or w > 1.0:
+        raise argparse.ArgumentTypeError(
+            f"Invalid --mlp_weight '{value}': must be 'auto' or between 0.0 and 1.0."
+        )
+    return w
+
+
+def _stable_softmax(logits: np.ndarray) -> np.ndarray:
+    """Compute numerically stable row-wise softmax returning float32 probabilities."""
+    z = np.asarray(logits, dtype=np.float64)
+    z = np.nan_to_num(z, nan=0.0, posinf=50.0, neginf=-50.0)
+    z = z - np.max(z, axis=1, keepdims=True)
+    exp_z = np.exp(np.clip(z, -50.0, 50.0))
+    denom = np.sum(exp_z, axis=1, keepdims=True)
+    denom = np.where(denom > 0.0, denom, 1.0)
+    return (exp_z / denom).astype(np.float32)
+
+
+def _compute_ece(probs: np.ndarray, y_true: np.ndarray, n_bins: int = 15) -> float:
+    """Compute 15-bin Expected Calibration Error (ECE) as a fraction in [0, 1]."""
+    n = len(y_true)
+    if n == 0:
+        return 0.0
+    confs = np.max(probs, axis=1)
+    preds = np.argmax(probs, axis=1)
+    accs = (preds == y_true).astype(np.float64)
+    bins = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    for i in range(n_bins):
+        if i == 0:
+            mask = (confs >= bins[i]) & (confs <= bins[i + 1])
+        else:
+            mask = (confs > bins[i]) & (confs <= bins[i + 1])
+        if np.any(mask):
+            ece += (np.sum(mask) / n) * abs(float(np.mean(accs[mask])) - float(np.mean(confs[mask])))
+    return float(ece)
+
+
+def _xgb_raw_logits(xgb_model, X_imputed: np.ndarray, expected_n_classes: int) -> np.ndarray:
+    """Extract raw uncalibrated margins/logits from XGBoost or fallback GBDT models."""
+    if hasattr(xgb_model, 'get_booster'):
+        try:
+            margins = xgb_model.predict(X_imputed, output_margin=True)
+            if isinstance(margins, np.ndarray) and margins.ndim == 2 and margins.shape[1] == expected_n_classes:
+                return margins.astype(np.float64)
+        except Exception:
+            pass
+    probs = np.clip(xgb_model.predict_proba(X_imputed), 1e-12, 1.0)
+    return np.log(probs).astype(np.float64)
+
+
+def _xgb_predict_proba_calibrated(
+    xgb_model,
+    X_imputed: np.ndarray,
+    temperature: float,
+    expected_n_classes: int
+) -> np.ndarray:
+    """Compute temperature-scaled probabilities for XGBoost or fallback GBDT models."""
+    temp = max(float(temperature), 0.1)
+    if abs(temp - 1.0) < 1e-6:
+        return xgb_model.predict_proba(X_imputed)
+    margins = _xgb_raw_logits(xgb_model, X_imputed, expected_n_classes)
+    return _stable_softmax(margins / temp)
+
+
 class TorchMLPClassifier:
     """PyTorch Deep Neural Network Classifier for Multimodal Crop Classification."""
     def __init__(self, hidden_layer_sizes=(512, 256, 128), max_iter=200, batch_size=256, lr=0.001, class_weights=None, all_classes=None, temperature: float = 1.2):
@@ -925,6 +1008,8 @@ class TorchMLPClassifier:
         self.model.train()
         for epoch in range(self.max_iter):
             for batch_x, batch_y in dataloader:
+                if len(batch_x) < 2:
+                    continue
                 batch_x = batch_x.to(self.device)
                 batch_y = batch_y.to(self.device)
 
@@ -938,22 +1023,33 @@ class TorchMLPClassifier:
         self.model.eval()
         return self
 
-    def predict_proba(self, X):
+    def predict_logits(self, X) -> np.ndarray:
+        """Run batched inference and return raw unscaled logits of shape (N, C)."""
         self.model.eval()
+        if len(X) == 0:
+            n_out = len(self.classes_) if self.classes_ is not None else 0
+            return np.zeros((0, n_out), dtype=np.float32)
+
         X_tensor = torch.tensor(X, dtype=torch.float32)
         dataset = TensorDataset(X_tensor)
-        dataloader = DataLoader(dataset, batch_size=min(len(X), 4096), shuffle=False)
+        dataloader = DataLoader(dataset, batch_size=min(max(len(X), 1), 4096), shuffle=False)
 
-        probs_list = []
+        logits_list = []
         with torch.no_grad():
             for (batch_x,) in dataloader:
                 batch_x = batch_x.to(self.device)
-                logits = self.model(batch_x)
-                scaled_logits = logits / self.temperature
-                probs = torch.softmax(scaled_logits, dim=1).cpu().numpy()
-                probs_list.append(probs)
+                logits = self.model(batch_x).cpu().numpy()
+                logits_list.append(logits)
 
-        return np.vstack(probs_list)
+        return np.vstack(logits_list).astype(np.float32)
+
+    def predict_proba(self, X):
+        if len(X) == 0:
+            n_out = len(self.classes_) if self.classes_ is not None else 0
+            return np.zeros((0, n_out), dtype=np.float32)
+        logits = self.predict_logits(X)
+        temp = max(float(getattr(self, 'temperature', 1.2)), 0.1)
+        return _stable_softmax(logits.astype(np.float64) / temp)
 
     def predict(self, X):
         probs = self.predict_proba(X)
@@ -965,10 +1061,18 @@ class EnsembleClassifier:
     """
     Unified Fusion Ensemble combining Deep PyTorch MLP and XGBoost GBDT via Soft Voting.
     """
-    def __init__(self, mlp_model, xgb_model, weight_mlp=0.65):
+    def __init__(self, mlp_model, xgb_model, weight_mlp=0.65, temperature_mlp=None, temperature_xgb=1.0):
         self.mlp_model = mlp_model
         self.xgb_model = xgb_model
-        self.weight_mlp = weight_mlp
+        self.weight_mlp = float(weight_mlp)
+        self.temperature_mlp = (
+            max(float(temperature_mlp), 0.1)
+            if temperature_mlp is not None
+            else max(float(getattr(mlp_model, 'temperature', 1.2)), 0.1)
+        )
+        self.temperature_xgb = max(float(temperature_xgb), 0.1)
+        self.auto_calibrated = False
+        self.calibration_metrics = {}
         self.classes_ = None
         self.xgb_classes_ = None
         self.imputer = SimpleImputer(strategy='mean')
@@ -977,6 +1081,9 @@ class EnsembleClassifier:
         X_sanitized = np.where(np.isfinite(X), X, np.nan)
         X_imputed = self.imputer.fit_transform(X_sanitized)
         X_imputed = np.nan_to_num(X_imputed, nan=0.0, posinf=0.0, neginf=0.0)
+
+        if hasattr(self.mlp_model, 'temperature'):
+            self.mlp_model.temperature = self.temperature_mlp
 
         print("  [Fusion 1/2] Training PyTorch Deep MLP Model...")
         self.mlp_model.fit(X_imputed, y)
@@ -1029,7 +1136,11 @@ class EnsembleClassifier:
         X_imputed = self.imputer.transform(X_sanitized)
         X_imputed = np.nan_to_num(X_imputed, nan=0.0, posinf=0.0, neginf=0.0)
         p_mlp = self.mlp_model.predict_proba(X_imputed)
-        p_xgb_raw = self.xgb_model.predict_proba(X_imputed)
+
+        t_xgb = getattr(self, 'temperature_xgb', 1.0)
+        p_xgb_raw = _xgb_predict_proba_calibrated(
+            self.xgb_model, X_imputed, t_xgb, len(self.xgb_classes_)
+        )
 
         p_xgb = np.zeros((X.shape[0], len(self.classes_)), dtype=np.float32)
         p_xgb[:, self.xgb_classes_] = p_xgb_raw
@@ -1043,6 +1154,270 @@ class EnsembleClassifier:
         if le is not None:
             return le.inverse_transform(preds_enc)
         return self.classes_[preds_enc]
+
+
+def _calibrate_fusion_ensemble(
+    X_raw: np.ndarray,
+    y_raw: np.ndarray,
+    seg_ids: np.ndarray,
+    all_classes: np.ndarray,
+    n_jobs: int = 4,
+    val_fraction: float = 0.15,
+    mlp_max_iter: int = 200,
+    xgb_n_estimators: int = 350,
+    random_state: int = 42,
+) -> Tuple[float, float, float, Dict]:
+    """
+    Jointly optimize scalar MLP fusion weight `w` and model temperatures `(T_mlp, T_xgb)`
+    by minimizing log-loss on an internal parcel-grouped validation split carved strictly
+    from `learn` samples (leaving `control` completely untouched).
+    """
+    fallback = (0.65, 1.2, 1.0, {'calibrated': False, 'mode': 'fallback', 'weight_mlp': 0.65, 'temperature_mlp': 1.2, 'temperature_xgb': 1.0})
+
+    if not HAS_SCIPY_OPTIMIZE or minimize is None:
+        print("    [WARNING] scipy.optimize.minimize unavailable; falling back to fixed fusion (0.65 / T=1.2, 1.0).")
+        return fallback[0], fallback[1], fallback[2], {**fallback[3], 'reason': 'scipy_unavailable'}
+
+    n_total = len(y_raw)
+    if n_total < 200 or len(all_classes) < 2:
+        print(f"    [WARNING] Insufficient samples ({n_total}) or classes ({len(all_classes)}) for auto-calibration; using fixed fallback.")
+        return fallback[0], fallback[1], fallback[2], {**fallback[3], 'reason': 'insufficient_total_samples'}
+
+    print("  [Auto-Calibration] Optimizing fusion (w, T_mlp, T_xgb) on internal validation split within learn...")
+
+    seg_arr = np.asarray(seg_ids) if seg_ids is not None else np.arange(n_total)
+    has_duplicate_groups = len(np.unique(seg_arr)) < n_total
+
+    # Protect rare classes (<2 samples, or <2 distinct segments when grouped) by pinning them strictly to cal_train
+    forced_train_mask = np.zeros(n_total, dtype=bool)
+    for c in all_classes:
+        c_mask = (y_raw == c)
+        if has_duplicate_groups:
+            c_groups = np.unique(seg_arr[c_mask])
+            if len(c_groups) < 2:
+                forced_train_mask |= np.isin(seg_arr, c_groups)
+        else:
+            if int(np.sum(c_mask)) < 2:
+                forced_train_mask |= c_mask
+
+    splittable_idx = np.where(~forced_train_mask)[0]
+    forced_idx = np.where(forced_train_mask)[0]
+
+    if len(splittable_idx) < 120 or len(np.unique(y_raw[splittable_idx])) < 2:
+        print("    [WARNING] Too few splittable samples after rare-class protection; using fixed fallback (0.65 / T=1.2, 1.0).")
+        return fallback[0], fallback[1], fallback[2], {**fallback[3], 'reason': 'insufficient_splittable_samples'}
+
+    split_mode = "stratified_group" if has_duplicate_groups else "stratified"
+    tr_rel, val_rel = None, None
+    try:
+        if has_duplicate_groups:
+            n_splits = max(2, min(10, int(round(1.0 / val_fraction))))
+            sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+            best_diff = float('inf')
+            for cand_tr, cand_val in sgkf.split(X_raw[splittable_idx], y_raw[splittable_idx], groups=seg_arr[splittable_idx]):
+                if len(cand_val) == 0 or len(cand_tr) == 0:
+                    continue
+                frac = len(cand_val) / len(splittable_idx)
+                diff = abs(frac - val_fraction)
+                if diff < best_diff:
+                    best_diff = diff
+                    tr_rel, val_rel = cand_tr, cand_val
+        else:
+            n_splittable_classes = len(np.unique(y_raw[splittable_idx]))
+            min_test_cnt = max(int(round(val_fraction * len(splittable_idx))), n_splittable_classes)
+            if min_test_cnt >= int(0.45 * len(splittable_idx)):
+                raise ValueError("splittable pool too small for stratified class coverage")
+            test_arg = min_test_cnt if min_test_cnt > int(round(val_fraction * len(splittable_idx))) else val_fraction
+            sss = StratifiedShuffleSplit(n_splits=1, test_size=test_arg, random_state=random_state)
+            tr_rel, val_rel = next(sss.split(X_raw[splittable_idx], y_raw[splittable_idx]))
+    except Exception as e:
+        print(f"    [WARNING] Auto-calibration split failed ({e}); using fixed fallback (0.65 / T=1.2, 1.0).")
+        return fallback[0], fallback[1], fallback[2], {**fallback[3], 'reason': f'split_failed: {e}'}
+
+    if tr_rel is None or val_rel is None:
+        print("    [WARNING] Empty auto-calibration fold; using fixed fallback (0.65 / T=1.2, 1.0).")
+        return fallback[0], fallback[1], fallback[2], {**fallback[3], 'reason': 'empty_fold'}
+
+    cal_tr_idx = np.concatenate([forced_idx, splittable_idx[tr_rel]])
+    cal_val_idx = splittable_idx[val_rel]
+
+    # Ensure every class present in splittable pool keeps at least 1 sample in cal_tr_idx
+    missing_in_tr = set(np.unique(y_raw)) - set(np.unique(y_raw[cal_tr_idx]))
+    if missing_in_tr:
+        move_mask = np.isin(y_raw[cal_val_idx], list(missing_in_tr))
+        cal_tr_idx = np.concatenate([cal_tr_idx, cal_val_idx[move_mask]])
+        cal_val_idx = cal_val_idx[~move_mask]
+
+    if len(cal_val_idx) < 100 or len(np.unique(y_raw[cal_val_idx])) < 2:
+        print(f"    [WARNING] Validation fold too small ({len(cal_val_idx)} samples); using fixed fallback (0.65 / T=1.2, 1.0).")
+        return fallback[0], fallback[1], fallback[2], {**fallback[3], 'reason': 'val_fold_too_small', 'n_val': int(len(cal_val_idx))}
+
+    X_cal_tr, y_cal_tr = X_raw[cal_tr_idx], y_raw[cal_tr_idx]
+    X_cal_val, y_cal_val = X_raw[cal_val_idx], y_raw[cal_val_idx]
+
+    # Strict leak-free preprocessing fitted ONLY on cal_train
+    cal_keep = _clean_label_noise(X_cal_tr, y_cal_tr, all_classes, prune_pct=0.02)
+    X_cal_tr, y_cal_tr = X_cal_tr[cal_keep], y_cal_tr[cal_keep]
+
+    cal_scaler = StandardScaler()
+    X_cal_tr_s = cal_scaler.fit_transform(X_cal_tr)
+    X_cal_val_s = cal_scaler.transform(X_cal_val)
+
+    cal_imp = SimpleImputer(strategy='mean')
+    X_cal_tr_s = np.nan_to_num(
+        cal_imp.fit_transform(np.where(np.isfinite(X_cal_tr_s), X_cal_tr_s, np.nan)),
+        nan=0.0, posinf=0.0, neginf=0.0
+    )
+    X_cal_val_s = np.nan_to_num(
+        cal_imp.transform(np.where(np.isfinite(X_cal_val_s), X_cal_val_s, np.nan)),
+        nan=0.0, posinf=0.0, neginf=0.0
+    )
+
+    print(f"    Split ({split_mode}): cal_train={len(y_cal_tr)} | cal_val={len(y_cal_val)} samples")
+
+    cal_class_weights = _calculate_class_weights(y_cal_tr, all_classes)
+    cal_mlp = TorchMLPClassifier(
+        hidden_layer_sizes=(512, 256, 128),
+        max_iter=mlp_max_iter,
+        batch_size=256,
+        lr=0.001,
+        class_weights=cal_class_weights,
+        all_classes=all_classes,
+        temperature=1.2
+    )
+    cal_mlp.fit(X_cal_tr_s, y_cal_tr)
+
+    y_cal_tr_enc = cal_mlp.le.transform(y_cal_tr)
+    y_cal_val_enc = cal_mlp.le.transform(y_cal_val)
+    n_total_classes = len(cal_mlp.classes_)
+    class_labels_idx = list(range(n_total_classes))
+
+    cal_xgb_classes = np.unique(y_cal_tr_enc)
+    cal_xgb_le = LabelEncoder()
+    cal_xgb_le.fit(cal_xgb_classes)
+    y_cal_tr_xgb = cal_xgb_le.transform(y_cal_tr_enc)
+    cal_sample_weight_xgb = cal_class_weights[y_cal_tr_enc]
+
+    if HAS_XGBOOST:
+        cal_xgb = xgb.XGBClassifier(
+            n_estimators=xgb_n_estimators,
+            max_depth=7,
+            learning_rate=0.08,
+            subsample=0.85,
+            colsample_bytree=0.85,
+            tree_method='hist',
+            random_state=random_state,
+            n_jobs=n_jobs,
+            eval_metric='mlogloss'
+        )
+    else:
+        from sklearn.ensemble import HistGradientBoostingClassifier
+        cal_xgb = HistGradientBoostingClassifier(
+            max_iter=min(xgb_n_estimators, 300),
+            learning_rate=0.08,
+            max_depth=7,
+            random_state=random_state
+        )
+
+    try:
+        cal_xgb.fit(X_cal_tr_s, y_cal_tr_xgb, sample_weight=cal_sample_weight_xgb)
+    except Exception:
+        from sklearn.ensemble import HistGradientBoostingClassifier
+        cal_xgb = HistGradientBoostingClassifier(
+            max_iter=300,
+            learning_rate=0.08,
+            max_depth=7,
+            random_state=random_state
+        )
+        cal_xgb.fit(X_cal_tr_s, y_cal_tr_xgb, sample_weight=cal_sample_weight_xgb)
+
+    z_mlp_val = cal_mlp.predict_logits(X_cal_val_s).astype(np.float64)
+    m_xgb_val = _xgb_raw_logits(cal_xgb, X_cal_val_s, len(cal_xgb_classes))
+
+    def _blend_probs(w_val: float, t_mlp: float, t_xgb: float) -> np.ndarray:
+        pm = _stable_softmax(z_mlp_val / max(float(t_mlp), 0.1)).astype(np.float64)
+        px_sub = _stable_softmax(m_xgb_val / max(float(t_xgb), 0.1)).astype(np.float64)
+        px = np.zeros_like(pm)
+        px[:, cal_xgb_classes] = px_sub
+        p = np.clip(float(w_val) * pm + (1.0 - float(w_val)) * px, 1e-12, 1.0)
+        p = p / np.sum(p, axis=1, keepdims=True)
+        return p
+
+    # Individual model accuracy diagnostics
+    p_mlp_base = _stable_softmax(z_mlp_val / 1.2)
+    p_xgb_sub_base = _stable_softmax(m_xgb_val / 1.0)
+    p_xgb_base = np.zeros_like(p_mlp_base)
+    p_xgb_base[:, cal_xgb_classes] = p_xgb_sub_base
+    mlp_oa = float(accuracy_score(y_cal_val_enc, np.argmax(p_mlp_base, axis=1)) * 100.0)
+    xgb_oa = float(accuracy_score(y_cal_val_enc, np.argmax(p_xgb_base, axis=1)) * 100.0)
+
+    # Baseline fixed (0.65, 1.2, 1.0) metrics on cal_val
+    p_base = _blend_probs(0.65, 1.2, 1.0)
+    base_ll = float(log_loss(y_cal_val_enc, p_base, labels=class_labels_idx))
+    base_preds = np.argmax(p_base, axis=1)
+    base_oa = float(accuracy_score(y_cal_val_enc, base_preds) * 100.0)
+    base_mf1 = float(f1_score(y_cal_val_enc, base_preds, average='macro', zero_division=0) * 100.0)
+    base_ece = float(_compute_ece(p_base, y_cal_val_enc) * 100.0)
+
+    # Optimize (w, T_mlp, T_xgb) via L-BFGS-B across two starting points
+    bounds = [(0.15, 0.85), (0.5, 4.0), (0.5, 4.0)]
+
+    def _objective(params):
+        p = _blend_probs(params[0], params[1], params[2])
+        return float(log_loss(y_cal_val_enc, p, labels=class_labels_idx))
+
+    best_params = None
+    best_loss = float('inf')
+    for x0 in ([0.65, 1.5, 1.1], [0.50, 2.0, 1.3]):
+        try:
+            res = minimize(_objective, x0=x0, bounds=bounds, method='L-BFGS-B')
+            cand_loss = float(res.fun)
+            if np.isfinite(cand_loss) and cand_loss < best_loss:
+                best_loss = cand_loss
+                best_params = [float(v) for v in res.x]
+        except Exception:
+            continue
+
+    del cal_mlp, cal_xgb
+    if HAS_TORCH and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    if best_params is None:
+        print("    [WARNING] L-BFGS-B optimization failed; reverting to fixed fallback (0.65 / T=1.2, 1.0).")
+        return fallback[0], fallback[1], fallback[2], {**fallback[3], 'reason': 'optimizer_failed'}
+
+    w_opt, tm_opt, tx_opt = best_params
+    p_cal = _blend_probs(w_opt, tm_opt, tx_opt)
+    cal_ll = float(log_loss(y_cal_val_enc, p_cal, labels=class_labels_idx))
+    cal_preds = np.argmax(p_cal, axis=1)
+    cal_oa = float(accuracy_score(y_cal_val_enc, cal_preds) * 100.0)
+    cal_mf1 = float(f1_score(y_cal_val_enc, cal_preds, average='macro', zero_division=0) * 100.0)
+    cal_ece = float(_compute_ece(p_cal, y_cal_val_enc) * 100.0)
+
+    if not np.isfinite(cal_ll) or cal_ll > base_ll + 1e-6:
+        print(f"    [WARNING] Calibrated LogLoss ({cal_ll:.4f}) did not improve baseline ({base_ll:.4f}); reverting to fixed fallback.")
+        return fallback[0], fallback[1], fallback[2], {**fallback[3], 'reason': 'no_logloss_improvement'}
+
+    print(f"    Individual cal_val OA  : MLP={mlp_oa:.2f}% | XGB={xgb_oa:.2f}%")
+    print(f"    Baseline (0.65/1.2/1.0): OA={base_oa:.2f}% | Macro-F1={base_mf1:.2f}% | LogLoss={base_ll:.4f} | ECE={base_ece:.2f}%")
+    print(f"    Calibrated ({w_opt:.2f}/{tm_opt:.2f}/{tx_opt:.2f}): OA={cal_oa:.2f}% | Macro-F1={cal_mf1:.2f}% | LogLoss={cal_ll:.4f} | ECE={cal_ece:.2f}%")
+    print(f"    [OK] Learned fusion params -> weight_mlp={w_opt:.3f}, weight_xgb={1.0 - w_opt:.3f}, T_mlp={tm_opt:.2f}, T_xgb={tx_opt:.2f}")
+
+    cal_summary = {
+        'calibrated': True,
+        'mode': 'auto',
+        'split_mode': split_mode,
+        'n_train': int(len(y_cal_tr)),
+        'n_val': int(len(y_cal_val)),
+        'weight_mlp': float(w_opt),
+        'temperature_mlp': float(tm_opt),
+        'temperature_xgb': float(tx_opt),
+        'mlp_val_oa': mlp_oa,
+        'xgb_val_oa': xgb_oa,
+        'baseline': {'oa': base_oa, 'macro_f1': base_mf1, 'logloss': base_ll, 'ece': base_ece},
+        'calibrated_metrics': {'oa': cal_oa, 'macro_f1': cal_mf1, 'logloss': cal_ll, 'ece': cal_ece},
+    }
+    return float(w_opt), float(tm_opt), float(tx_opt), cal_summary
 
 # =====================================================================
 # Register model classes in __main__ and legacy namespaces for unpickling
@@ -1644,7 +2019,7 @@ class ProcessingPipelineS1S2:
         self,
         track: str,
         seg_mode: str = 'slic',
-        mlp_weight: float = 0.65,
+        mlp_weight: Union[str, float] = 'auto',
         s1_override: Optional[str] = None,
         s2_override: Optional[str] = None,
         nisar_override: Optional[str] = None,
@@ -1657,7 +2032,7 @@ class ProcessingPipelineS1S2:
     ):
         self.track = track
         self.seg_mode = seg_mode.lower()
-        self.mlp_weight = mlp_weight
+        self.mlp_weight = _parse_mlp_weight(mlp_weight)
         self.lpis_vector_override = lpis_vector
         self.overwrite = bool(overwrite)
         
@@ -1708,7 +2083,12 @@ class ProcessingPipelineS1S2:
         print(f" S1 SAR Raster:    {self.s1_ras.name if self.s1_ras else 'None'}")
         print(f" S2 Optical Raster:{' ' + self.s2_ras.name if self.s2_ras else ' None'}")
         print(f" NISAR L-Band SAR: {self.nisar_ras.name if self.nisar_ras else 'None (Fallback -> S1 + S2)'}")
-        print(f" Segmentation: {self.seg_mode.upper()} | Fusion weights: {self.mlp_weight:.2f} MLP + {1.0-self.mlp_weight:.2f} XGB")
+        fusion_label = (
+            "AUTO (calibrated w, T_mlp, T_xgb on internal validation)"
+            if self.mlp_weight == 'auto'
+            else f"{self.mlp_weight:.2f} MLP + {1.0 - self.mlp_weight:.2f} XGB (fixed)"
+        )
+        print(f" Segmentation: {self.seg_mode.upper()} | Fusion weights: {fusion_label}")
         print(f"============================================================")
 
         # Resolve Samples & Output Paths
@@ -3256,13 +3636,37 @@ class ProcessingPipelineS1S2:
         print(f"[Stage {stage}/{self.total_stages}] Training Unified Multimodal Fusion Ensemble (PyTorch MLP + XGBoost with Label Noise Filtering)...")
 
         df = pd.read_csv(self.sel_csv)
-        y = df['crop_id'].values
-        X = df.drop(columns=['crop_id', 'seg_id']).values
+        y_raw = df['crop_id'].values
+        seg_ids_raw = df['seg_id'].values if 'seg_id' in df.columns else np.arange(len(df))
+        feature_cols = [c for c in df.columns if c not in ('crop_id', 'seg_id')]
+        X_raw = df[feature_cols].values
 
-        all_classes = np.unique(y)
-        clean_mask = _clean_label_noise(X, y, all_classes, prune_pct=0.02)
-        X = X[clean_mask]
-        y = y[clean_mask]
+        all_classes = np.unique(y_raw)
+        n_jobs = int(os.environ.get("OMP_NUM_THREADS", 4))
+
+        if self.mlp_weight == 'auto':
+            weight_mlp, temp_mlp, temp_xgb, cal_summary = _calibrate_fusion_ensemble(
+                X_raw=X_raw,
+                y_raw=y_raw,
+                seg_ids=seg_ids_raw,
+                all_classes=all_classes,
+                n_jobs=n_jobs
+            )
+        else:
+            weight_mlp = float(self.mlp_weight)
+            temp_mlp = 1.2
+            temp_xgb = 1.0
+            cal_summary = {
+                'calibrated': False,
+                'mode': 'fixed',
+                'weight_mlp': weight_mlp,
+                'temperature_mlp': temp_mlp,
+                'temperature_xgb': temp_xgb
+            }
+
+        clean_mask = _clean_label_noise(X_raw, y_raw, all_classes, prune_pct=0.02)
+        X = X_raw[clean_mask]
+        y = y_raw[clean_mask]
 
         class_weights = _calculate_class_weights(y, all_classes)
 
@@ -3275,10 +3679,10 @@ class ProcessingPipelineS1S2:
             batch_size=256,
             lr=0.001,
             class_weights=class_weights,
-            all_classes=all_classes
+            all_classes=all_classes,
+            temperature=temp_mlp
         )
 
-        n_jobs = int(os.environ.get("OMP_NUM_THREADS", 4))
         if HAS_XGBOOST:
             xgb_clf = xgb.XGBClassifier(
                 n_estimators=350,
@@ -3300,10 +3704,18 @@ class ProcessingPipelineS1S2:
                 random_state=42
             )
 
-        ensemble = EnsembleClassifier(mlp_model=mlp, xgb_model=xgb_clf, weight_mlp=self.mlp_weight)
+        ensemble = EnsembleClassifier(
+            mlp_model=mlp,
+            xgb_model=xgb_clf,
+            weight_mlp=weight_mlp,
+            temperature_mlp=temp_mlp,
+            temperature_xgb=temp_xgb
+        )
         ensemble.fit(X_scaled, y)
+        ensemble.auto_calibrated = bool(cal_summary.get('calibrated', False))
+        ensemble.calibration_metrics = cal_summary
 
-        joblib.dump({'model': ensemble, 'scaler': scaler, 'features': df.drop(columns=['crop_id', 'seg_id']).columns.tolist()}, self.model_pkl)
+        joblib.dump({'model': ensemble, 'scaler': scaler, 'features': feature_cols, 'calibration': cal_summary}, self.model_pkl)
         print(f"    [OK] Model successfully trained and serialized: {self.model_pkl}\n")
     # --- Stage 6: Tile-based Object Inference with Bayesian Priors & Spatial Uncertainty ---
     def stage_6_classify_vector(self, force_recompute=False):
@@ -3324,6 +3736,12 @@ class ProcessingPipelineS1S2:
         data = joblib.load(self.model_pkl)
         clf = data['model']
         scaler = data['scaler']
+
+        w_loaded = getattr(clf, 'weight_mlp', 0.65)
+        tm_loaded = getattr(clf, 'temperature_mlp', getattr(getattr(clf, 'mlp_model', None), 'temperature', 1.2))
+        tx_loaded = getattr(clf, 'temperature_xgb', 1.0)
+        cal_tag = 'AUTO' if getattr(clf, 'auto_calibrated', False) else 'FIXED'
+        print(f"    Loaded Fusion Ensemble [{cal_tag}]: weight_mlp={w_loaded:.3f}, weight_xgb={1.0 - w_loaded:.3f}, T_mlp={tm_loaded:.2f}, T_xgb={tx_loaded:.2f}")
 
         ref_ras = self.s1_ras if self.s1_ras else self.s2_ras
         ds_info = gdal.Open(str(ref_ras))
@@ -4271,11 +4689,12 @@ class ProcessingPipelineS1S2:
 # =====================================================================
 
 def main_menu(pipeline):
+    weight_disp = "AUTO" if pipeline.mlp_weight == 'auto' else f"{pipeline.mlp_weight:.2f}"
     while True:
         menu = f"""
     --- Multimodal Crop Classification Pipeline (Unified MLP + XGBoost Fusion) ---
     Track: {pipeline.track} ({pipeline.country})
-    Model: Unified PyTorch MLP + XGBoost Fusion Ensemble (weight: {pipeline.mlp_weight:.2f})
+    Model: Unified PyTorch MLP + XGBoost Fusion Ensemble (weight: {weight_disp})
     Segmentation: {pipeline.seg_mode.upper()}
 
     [1] Stage 1: Generate Data Footprint (S1 + S2)
@@ -4314,7 +4733,7 @@ def main():
     parser.add_argument('-c', '--country', default=None, help="Country code, e.g. PT, NL, PL (processes all orbits sequentially)")
     parser.add_argument('--stage', default=None, help="Stage to run: 'A' (all 1-8), or single stage '1'..'8' (legacy '0'..'7' supported)")
     parser.add_argument('--seg_mode', default='slic', choices=['sam', 'slic', 'lpis'], help="Segmentation mode (default: slic)")
-    parser.add_argument('--mlp_weight', type=float, default=0.65, help="Weight of MLP in fusion ensemble (0.0 to 1.0, default: 0.65)")
+    parser.add_argument('--mlp_weight', type=_parse_mlp_weight, default='auto', help="Weight of MLP in fusion ensemble: 'auto' (default, calibrates w, T_mlp, T_xgb on internal validation) or fixed float 0.0 to 1.0")
     parser.add_argument('--s1_raster', default=None, help="Override path to Sentinel-1 Sigma0 VH/VV GeoTIFF raster")
     parser.add_argument('--s2_raster', default=None, help="Override path to Sentinel-2 Multi-temporal GeoTIFF raster")
     parser.add_argument('--lpis_vector', default=None, help="Path to official LPIS cadastral parcel vector file (.shp, .gpkg) for --seg_mode lpis")

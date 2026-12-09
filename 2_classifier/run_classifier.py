@@ -32,9 +32,10 @@ Execution Examples:
   # 1. Interactive setup wizard (simply run with zero arguments):
   python run_classifier.py
 
-  # 2. SOTA multimodal pipeline (Joint Presto S1S2 + Red-Edge + Tile I/O + Uncertainty):
+  # 2. SOTA multimodal pipeline (Joint Presto S1S2 + Red-Edge + Tile I/O + Auto-Calibrated Fusion):
   python run_classifier.py --track NL/orbit_37 --classifier mlpxgb_presto --seg_mode slic --stage A
   python run_classifier.py --track PT/orbit_147 --classifier mlpxgb_presto --seg_mode lpis --stage A
+  python run_classifier.py --track NL/orbit_37 --classifier mlpxgb_presto --seg_mode lpis --mlp_weight 0.65 --stage A  # fixed manual weight override
 
   # 3. Full automated pipeline using Meta AI SAM deep vision segmentation:
   python run_classifier.py --track NL/orbit_37 --classifier mlpxgb_presto --seg_mode sam --stage A
@@ -69,12 +70,13 @@ Execution Examples:
 import argparse
 import importlib
 import logging
+import math
 import os
 import pathlib
 import re
 import sys
 from pathlib import Path
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Union
 
 # Ensure local, modules and Archive_scripts imports work cleanly
 script_dir = Path(__file__).resolve().parent
@@ -108,6 +110,23 @@ except Exception:
     pass
 
 
+def _parse_mlp_weight(value) -> Union[str, float]:
+    """Parse --mlp_weight argument ('auto' or a float in [0.0, 1.0])."""
+    if isinstance(value, str) and value.strip().lower() == 'auto':
+        return 'auto'
+    try:
+        w = float(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(
+            f"Invalid --mlp_weight '{value}': expected 'auto' or a float in [0.0, 1.0]."
+        )
+    if not math.isfinite(w) or w < 0.0 or w > 1.0:
+        raise argparse.ArgumentTypeError(
+            f"Invalid --mlp_weight '{value}': must be 'auto' or between 0.0 and 1.0."
+        )
+    return w
+
+
 def discover_available_tracks() -> List[str]:
     """Scans workingDirs and workingDir to find all available country/orbit directories."""
     tracks = set()
@@ -129,7 +148,7 @@ def run_pipeline(
     seg_mode: str = 'slic',
     classifier_model: str = 'mlpxgb_presto',
     stage: Optional[str] = None,
-    mlp_weight: float = 0.65,
+    mlp_weight: Union[str, float] = 'auto',
     s1_override: Optional[str] = None,
     s2_override: Optional[str] = None,
     nisar_override: Optional[str] = None,
@@ -175,11 +194,13 @@ def run_pipeline(
             logging.error(f"Failed to run archived Presto-S1 classifier: {e}")
         return
 
-    # Handle pure MLP or pure XGBoost via weight adjustment
+    # Handle pure MLP, pure XGBoost, or adaptive/fixed weight adjustment
     if classifier_model == 'mlp':
         mlp_weight = 1.0
     elif classifier_model == 'xgb':
         mlp_weight = 0.0
+    else:
+        mlp_weight = _parse_mlp_weight(mlp_weight)
 
     # Primary multimodal SOTA engine (S1 + S2 + Presto + MLP + XGBoost)
     s1s2_mod = importlib.import_module("classifier_mlpxgb_presto")
@@ -301,6 +322,16 @@ def interactive_setup_wizard():
     cls_models = {'1': 'mlpxgb_presto', '2': 'mlp', '3': 'xgb'}
     classifier_model = cls_models.get(cls_choice, 'mlpxgb_presto')
 
+    mlp_weight: Union[str, float] = 'auto'
+    if classifier_model == 'mlpxgb_presto':
+        w_raw = input(" Enter MLP fusion weight ('auto' for adaptive calibration, or 0.0-1.0) [auto]: ").strip()
+        if w_raw:
+            try:
+                mlp_weight = _parse_mlp_weight(w_raw)
+            except argparse.ArgumentTypeError as e:
+                print(f"    [WARNING] {e} Using 'auto'.")
+                mlp_weight = 'auto'
+
     # Step 4: Select Execution Mode
     print("""
 ============================================================
@@ -333,6 +364,7 @@ def interactive_setup_wizard():
                     seg_mode=seg_mode,
                     classifier_model=classifier_model,
                     stage=stage_choice,
+                    mlp_weight=mlp_weight,
                     lpis_vector=lpis_vector
                 )
     else:
@@ -341,6 +373,7 @@ def interactive_setup_wizard():
             seg_mode=seg_mode,
             classifier_model=classifier_model,
             stage=stage_choice,
+            mlp_weight=mlp_weight,
             lpis_vector=lpis_vector
         )
 
@@ -424,8 +457,9 @@ Examples:
   # Launch interactive setup wizard (zero arguments):
   python run_classifier.py
 
-  # Multimodal Deep MLP + XGBoost + Presto (Recommended SOTA):
+  # Multimodal Deep MLP + XGBoost + Presto (Recommended SOTA, auto-calibrated fusion):
   python run_classifier.py --track NL/orbit_37 --classifier mlpxgb_presto --seg_mode slic --stage A
+  python run_classifier.py --track NL/orbit_37 --classifier mlpxgb_presto --seg_mode lpis --mlp_weight 0.65 --stage A
 
   # Vision Foundation Model Segmentation (Meta AI SAM):
   python run_classifier.py --track NL/orbit_37 --classifier mlpxgb_presto --seg_mode sam --stage A
@@ -450,7 +484,7 @@ Examples:
                         choices=['mlpxgb_presto', 'mlpxgb_presto_s1s2', 's1s2', 'mlp', 'xgb', 'presto_s1', 'otb'],
                         help="Classifier model: 'mlpxgb_presto' [Multimodal S1+S2 SOTA] (default), 'mlp' [S1+S2], 'xgb' [S1+S2] (archived: 'presto_s1', 'otb')")
     parser.add_argument('--seg_mode', default='slic', choices=['slic', 'sam', 'lpis'], help="Segmentation mode: 'slic' (superpixels), 'sam' (Meta AI), 'lpis' (cadastre) (default: slic)")
-    parser.add_argument('--mlp_weight', type=float, default=0.65, help="Weight of MLP in fusion ensemble (0.0 to 1.0, default: 0.65)")
+    parser.add_argument('--mlp_weight', type=_parse_mlp_weight, default='auto', help="MLP weight in fusion ensemble: 'auto' (default, calibrates w, T_mlp, T_xgb on internal validation) or fixed float 0.0 to 1.0")
     parser.add_argument('--s1_raster', default=None, help="Override path to Sentinel-1 Sigma0 GeoTIFF raster")
     parser.add_argument('--s2_raster', default=None, help="Override path to Sentinel-2 Multi-temporal GeoTIFF raster")
     parser.add_argument('--nisar_raster', default=None, help="Optional override path to NISAR L2 GCOV GeoTIFF stack or mosaic folder (auto-fallback to S1+S2 if absent)")

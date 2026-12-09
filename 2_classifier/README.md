@@ -401,7 +401,7 @@ python 2_classifier/run_merge.py --country PT --classifier mlpxgb_presto --seg_m
 | `--classifier` | choice | `mlpxgb_presto` | Classifier model: `mlpxgb_presto` [S1+S2 SOTA], `mlp` [S1+S2], `xgb` [S1+S2], `presto_s1` [S1 only], `otb` [S1+S2]. |
 | `--seg_mode` | choice | `slic` | Segmentation mode: `slic` (superpixels), `sam` (Meta AI), `lpis` (cadastre). |
 | `--stage` | string | `None` | Stage to execute: `A` (all stages 1-8), or single stage `1`..`8` (legacy `0`..`7` supported). |
-| `--mlp_weight` | float | `0.65` | Weight of MLP in fusion ensemble (0.0 to 1.0; remaining weight assigned to XGBoost). |
+| `--mlp_weight` | auto / float | `auto` | Fusion weight mode: `auto` (default, jointly calibrates scalar MLP weight `w` and model temperatures `T_mlp`, `T_xgb` on an internal validation split inside `learn`) or fixed float in `0.0–1.0` (remaining weight assigned to XGBoost). |
 | `--s1_raster` | string | `None` | Optional explicit path override to Sentinel-1 BigTIFF raster. |
 | `--s2_raster` | string | `None` | Optional explicit path override to Sentinel-2 BigTIFF raster. |
 | `--nisar_raster` | string | `None` | Optional explicit path override to NISAR L-band BigTIFF raster (`*_NISAR_GCOV_L_timeseries.tif`). Automatically falls back to `S1 + S2` if absent. |
