@@ -253,7 +253,8 @@ def prepare_orbit_cutline_shapefile(
                             for j in range(sub_g.GetGeometryCount()):
                                 clean_mp.AddGeometry(sub_g.GetGeometryRef(j).Clone())
             if not clean_mp.IsEmpty():
-                clip_geom = clean_mp
+                unioned_mp = clean_mp.UnaryUnion()
+                clip_geom = unioned_mp if (unioned_mp is not None and not unioned_mp.IsEmpty()) else clean_mp
 
         out_dir.mkdir(parents=True, exist_ok=True)
         cut_shp = out_dir / "_clean_orbit_cutline.shp"

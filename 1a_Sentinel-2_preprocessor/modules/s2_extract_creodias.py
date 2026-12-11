@@ -214,13 +214,16 @@ def load_shapefile_geometry_ogr(shp_path: Path, target_epsg: int = 4326, country
     if union_geom.IsEmpty():
         return None
 
-    res_geom = union_geom.MakeValid()
-    try:
-        buf = res_geom.Buffer(0.0)
-        if buf is not None and not buf.IsEmpty():
-            res_geom = buf
-    except Exception:
-        pass
+    # Dissolve adjacent NUTS2 polygons via UnaryUnion BEFORE MakeValid/reprojection;
+    # calling MakeValid() on an undissolved MultiPolygon with shared borders uses GEOS
+    # linework even-odd parity and erases landlocked interior regions as holes.
+    res_geom = union_geom.UnaryUnion()
+    if res_geom is None or res_geom.IsEmpty():
+        res_geom = union_geom.UnionCascaded()
+    if res_geom is None or res_geom.IsEmpty():
+        res_geom = union_geom
+    if not res_geom.IsValid():
+        res_geom = res_geom.MakeValid()
 
     if target_epsg != 4326:
         dst_srs = osr.SpatialReference()
@@ -228,7 +231,8 @@ def load_shapefile_geometry_ogr(shp_path: Path, target_epsg: int = 4326, country
         dst_srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
         ct_out = osr.CoordinateTransformation(srs_4326, dst_srs)
         res_geom.Transform(ct_out)
-        res_geom = res_geom.MakeValid()
+        if not res_geom.IsValid():
+            res_geom = res_geom.MakeValid()
     return res_geom
 
 
@@ -333,7 +337,10 @@ def _extract_active_s1_raster_footprint(s1_tif_path: Path, target_epsg: int = 43
         if s1_geom.IsEmpty():
             return None
 
-        s1_geom = s1_geom.MakeValid().Buffer(200.0).SimplifyPreserveTopology(150.0).MakeValid().Buffer(0.0)
+        unioned = s1_geom.UnaryUnion()
+        if unioned is not None and not unioned.IsEmpty():
+            s1_geom = unioned
+        s1_geom = s1_geom.MakeValid().Buffer(200.0).SimplifyPreserveTopology(150.0).MakeValid()
         dst_srs = osr.SpatialReference()
         dst_srs.ImportFromEPSG(target_epsg)
         dst_srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)

@@ -213,29 +213,41 @@ def load_shapefile_geometry_filtered(
             g.Transform(to_4326)
         if is_overseas_territory_4326(g, c_up):
             continue
+        if not g.IsValid():
+            g = g.MakeValid()
+        if g is None or g.IsEmpty():
+            continue
         if from_4326_to_dst:
             g.Transform(from_4326_to_dst)
+            if not g.IsValid():
+                g = g.MakeValid()
         g_type = g.GetGeometryType() & ~ogr.wkb25Bit
         if g_type == ogr.wkbPolygon:
             union_geom.AddGeometry(g)
-        elif g_type == ogr.wkbMultiPolygon:
+        elif g_type in (ogr.wkbMultiPolygon, ogr.wkbGeometryCollection):
             for i in range(g.GetGeometryCount()):
-                union_geom.AddGeometry(g.GetGeometryRef(i).Clone())
+                sub_g = g.GetGeometryRef(i)
+                if sub_g and (sub_g.GetGeometryType() & ~ogr.wkb25Bit) == ogr.wkbPolygon:
+                    union_geom.AddGeometry(sub_g.Clone())
 
     ds = None
     if union_geom.IsEmpty():
         return None
 
-    if make_valid:
-        valid_geom = union_geom.MakeValid()
-        try:
-            res = valid_geom.Buffer(0.0)
-            if res is not None and not res.IsEmpty():
-                return res
-        except Exception:
-            pass
-        return valid_geom
-    return union_geom
+    # Dissolve adjacent polygons (e.g. touching NUTS2 regions) via UnaryUnion BEFORE MakeValid.
+    # Calling MakeValid() directly on an undissolved MultiPolygon with shared borders applies
+    # GEOS linework even-odd parity and erases landlocked interior regions as holes.
+    dissolved = union_geom.UnaryUnion()
+    if dissolved is None or dissolved.IsEmpty():
+        dissolved = union_geom.UnionCascaded()
+    if dissolved is None or dissolved.IsEmpty():
+        dissolved = union_geom
+
+    if make_valid or not dissolved.IsValid():
+        valid_geom = dissolved.MakeValid() if not dissolved.IsValid() else dissolved
+        if valid_geom is not None and not valid_geom.IsEmpty():
+            return valid_geom
+    return dissolved
 
 
 def load_country_geometry(country_code: str, aux_dir: pathlib.Path = None) -> ogr.Geometry | None:

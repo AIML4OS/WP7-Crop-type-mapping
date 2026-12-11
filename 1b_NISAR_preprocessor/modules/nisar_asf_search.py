@@ -323,7 +323,10 @@ def _extract_active_s1_raster_footprint(s1_tif_path: Path, target_epsg: int = 43
         if s1_geom.IsEmpty():
             return None
 
-        s1_geom = s1_geom.MakeValid().Buffer(200.0).SimplifyPreserveTopology(150.0).MakeValid().Buffer(0.0)
+        unioned = s1_geom.UnaryUnion()
+        if unioned is not None and not unioned.IsEmpty():
+            s1_geom = unioned
+        s1_geom = s1_geom.MakeValid().Buffer(200.0).SimplifyPreserveTopology(150.0).MakeValid()
         dst_srs = osr.SpatialReference()
         dst_srs.ImportFromEPSG(target_epsg)
         dst_srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
