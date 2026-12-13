@@ -517,11 +517,11 @@ def compute_dynamic_bayesian_priors(
     country: str = ""
 ) -> np.ndarray:
     """
-    Computes intelligent dynamic Bayesian priors combining:
-      1. Physical parcel area distribution P_true = Count_c * Area_threshold_c.
-      2. Inversion of training loss bias P_train = sqrt(Total / (N * Count_c)).
-      3. Power 0.7 exponential smoothing.
-      4. Strict zeroing of non-existent classes in the orbit (Count_c == 0 -> 0.0).
+    Computes dynamic Bayesian priors correcting for sqrt class loss weighting:
+      1. Auto-detects area-proportional sampling (max/median >= 5.0, e.g. FR/IE) vs balanced sampling (NL/PT),
+         avoiding double-counting parcel surface area when counts already reflect true acreage.
+      2. Models the true effective training prior P_eff_train(c) ∝ n_c * sqrt(N / (K * n_c)) ∝ sqrt(n_c).
+      3. Applies median-centered power-0.5 smoothing with safe [0.15, 6.0] bounds and strict zeroing for absent classes.
     """
     if id_to_name is None:
         id_to_name = {}
@@ -530,55 +530,57 @@ def compute_dynamic_bayesian_priors(
     if n_classes == 0 or total_samples == 0:
         return np.ones(n_classes, dtype=np.float32) / max(n_classes, 1)
 
-    # 1. P_true: physical parcel surface area distribution
-    area_multipliers = np.array([
-        get_crop_area_multiplier(int(c), id_to_name.get(int(c), ""), expected_classes=n_classes, country=country)
-        for c in classes
-    ], dtype=np.float64)
-
     counts_arr = np.array([float(class_counts.get(c, 0)) for c in classes], dtype=np.float64)
-    true_area = counts_arr * area_multipliers
-    sum_true_area = np.sum(true_area)
-    if sum_true_area > 0:
-        p_true = true_area / sum_true_area
-    else:
-        p_true = np.ones(n_classes, dtype=np.float64) / n_classes
+    pos_mask = counts_arr > 0
+    if not np.any(pos_mask):
+        return np.ones(n_classes, dtype=np.float32) / max(n_classes, 1)
 
-    # 2. P_train: exact training bias injected by square-root class loss weights
-    train_bias = np.zeros(n_classes, dtype=np.float64)
-    for i, c in enumerate(classes):
-        cnt = float(class_counts.get(c, 0))
-        if cnt > 0:
-            train_bias[i] = math.sqrt(total_samples / (n_classes * cnt))
+    # 1. Estimate true landscape prior P_true without double-counting area on area-proportional datasets
+    pos_counts = counts_arr[pos_mask]
+    is_proportional = (float(np.max(pos_counts)) / max(float(np.median(pos_counts)), 1.0)) >= 5.0
+    if is_proportional:
+        p_true = counts_arr / np.sum(counts_arr)
+    else:
+        area_multipliers = np.array([
+            get_crop_area_multiplier(int(c), id_to_name.get(int(c), ""), expected_classes=n_classes, country=country)
+            for c in classes
+        ], dtype=np.float64)
+        true_area = counts_arr * area_multipliers
+        sum_true_area = float(np.sum(true_area))
+        if sum_true_area > 0:
+            p_true = true_area / sum_true_area
         else:
-            train_bias[i] = 0.0
+            p_true = pos_mask.astype(np.float64) / float(np.sum(pos_mask))
 
-    sum_train_bias = np.sum(train_bias)
-    if sum_train_bias > 0:
-        p_train = train_bias / sum_train_bias
+    # 2. Exact effective training prior injected by square-root class loss weights (n_c * w_c ∝ sqrt(n_c))
+    n_present = int(np.sum(pos_mask))
+    eff_train = np.zeros(n_classes, dtype=np.float64)
+    for i in range(n_classes):
+        if counts_arr[i] > 0:
+            w_c = math.sqrt(total_samples / (n_present * counts_arr[i]))
+            eff_train[i] = counts_arr[i] * w_c
+
+    sum_eff_train = float(np.sum(eff_train))
+    if sum_eff_train > 0:
+        p_eff_train = eff_train / sum_eff_train
     else:
-        p_train = np.ones(n_classes, dtype=np.float64) / n_classes
+        p_eff_train = pos_mask.astype(np.float64) / float(np.sum(pos_mask))
 
-    # 3. Bayesian Correction Factor with SATMIROL 0.7 smoothing
+    # 3. Median-centered Bayesian correction with mild 0.5 smoothing and [0.15, 6.0] clipping
+    ratio = np.zeros(n_classes, dtype=np.float64)
+    ratio[pos_mask] = p_true[pos_mask] / (p_eff_train[pos_mask] + 1e-12)
+    med_ratio = float(np.median(ratio[pos_mask]))
+    if med_ratio > 0.0:
+        ratio[pos_mask] = ratio[pos_mask] / med_ratio
+
     w_bayes = np.zeros(n_classes, dtype=np.float64)
-    for i, c in enumerate(classes):
-        if class_counts.get(c, 0) == 0:
-            w_bayes[i] = 0.0
-        else:
-            ratio = p_true[i] / (p_train[i] + 1e-9)
-            w_bayes[i] = math.pow(ratio, 0.7)
+    w_bayes[pos_mask] = np.clip(np.power(ratio[pos_mask], 0.5), 0.15, 6.0)
 
-    # 4. Clipping and strict zeroing
-    w_bayes = np.clip(w_bayes, 0.01, 10.0)
-    for i, c in enumerate(classes):
-        if class_counts.get(c, 0) == 0:
-            w_bayes[i] = 0.0
-
-    sum_w = np.sum(w_bayes)
+    sum_w = float(np.sum(w_bayes))
     if sum_w > 0:
         priors_arr = (w_bayes / sum_w).astype(np.float32)
     else:
-        priors_arr = (np.ones(n_classes, dtype=np.float32) / n_classes)
+        priors_arr = (pos_mask.astype(np.float32) / float(np.sum(pos_mask)))
 
     return priors_arr
 
@@ -3800,7 +3802,11 @@ class ProcessingPipelineS1S2:
             id_to_name=id_to_name,
             country=self.country
         )
-        print("    Dynamic Bayesian class priors calculated:")
+        pos_p = priors_arr[priors_arr > 0]
+        spread = float(pos_p.max() / pos_p.min()) if len(pos_p) > 0 else 1.0
+        pos_c = [float(class_counts.get(c, 0)) for c in classes if class_counts.get(c, 0) > 0]
+        mode_tag = "area-proportional" if (pos_c and max(pos_c) / max(float(np.median(pos_c)), 1.0) >= 5.0) else "balanced+area-mult"
+        print(f"    Dynamic Bayesian class priors calculated (mode={mode_tag}, max/min spread={spread:.1f}x):")
         for c_val, p_val in zip(classes, priors_arr):
             c_name = id_to_name.get(int(c_val), f"Class {c_val}")
             c_cnt = class_counts.get(c_val, 0)
