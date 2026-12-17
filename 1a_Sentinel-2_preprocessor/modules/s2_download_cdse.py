@@ -69,6 +69,7 @@ except Exception:
     pass
 
 S2_BANDS_20M = ['B02', 'B03', 'B04', 'B05', 'B06', 'B07', 'B8A', 'B11', 'B12', 'SCL']
+_RETRYABLE_HTTP_STATUS = {429, 500, 502, 503, 504}
 
 COUNTRY_ORBITS = {
     'AL': [80, 153],  # DESCENDING (100.0%) - 2 orbits
@@ -158,6 +159,17 @@ _token_fetch_time = 0
 _token_lock = threading.Lock()
 
 
+def _compute_retry_delay(resp, default_delay: float) -> float:
+    """Returns Retry-After delay capped at 60s when numeric, otherwise default_delay."""
+    retry_after = resp.headers.get("Retry-After") if resp is not None and hasattr(resp, "headers") else None
+    if retry_after is not None:
+        try:
+            return max(0.0, min(60.0, float(str(retry_after).strip())))
+        except (ValueError, TypeError):
+            pass
+    return float(default_delay)
+
+
 class CDSETokenManager:
     @staticmethod
     def get_token(username: str, password: str) -> str:
@@ -175,12 +187,38 @@ class CDSETokenManager:
                 'password': password
             }
             headers = {'Content-Type': 'application/x-www-form-urlencoded'}
-            resp = requests.post(token_url, data=data, headers=headers, timeout=30)
-            resp.raise_for_status()
-            token = resp.json()['access_token']
-            _cached_token = token
-            _token_fetch_time = now
-            return _cached_token
+            max_attempts = 4
+            retry_delays = (2, 5, 10)
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    resp = requests.post(token_url, data=data, headers=headers, timeout=30)
+                    status_code = getattr(resp, "status_code", None)
+                    if isinstance(status_code, int) and status_code in _RETRYABLE_HTTP_STATUS:
+                        raise requests.exceptions.HTTPError(
+                            f"HTTP {status_code} from CDSE token endpoint", response=resp
+                        )
+                    resp.raise_for_status()
+                    token = resp.json()['access_token']
+                    _cached_token = token
+                    _token_fetch_time = time.time()
+                    return _cached_token
+                except requests.exceptions.HTTPError as e:
+                    err_status = getattr(e.response, "status_code", None)
+                    if err_status not in _RETRYABLE_HTTP_STATUS or attempt == max_attempts:
+                        raise
+                    delay = _compute_retry_delay(e.response, retry_delays[attempt - 1])
+                    logging.warning(
+                        f"CDSE token request returned HTTP {err_status} (attempt {attempt}/{max_attempts}); retrying in {delay:.1f}s..."
+                    )
+                    time.sleep(delay)
+                except (requests.exceptions.Timeout, requests.exceptions.ConnectionError, ValueError) as e:
+                    if attempt == max_attempts:
+                        raise
+                    delay = retry_delays[attempt - 1]
+                    logging.warning(
+                        f"CDSE token request failed ({e}) (attempt {attempt}/{max_attempts}); retrying in {delay:.1f}s..."
+                    )
+                    time.sleep(delay)
 
 
 def load_shapefile_geometry_ogr(shp_path: Path, target_epsg: int = 4326, country_code: Optional[str] = None) -> Optional[ogr.Geometry]:
@@ -245,41 +283,99 @@ class Sentinel2FinderCDSE:
         )
 
         products = []
-        try:
-            while next_url:
-                resp = requests.get(next_url, timeout=45)
-                resp.raise_for_status()
-                data = resp.json()
-                items = data.get('value', [])
-                for item in items:
-                    name = item['Name']
-                    tile_match = re.search(r'_T([0-9]{2}[A-Z]{3})_', name)
-                    tile_name = tile_match.group(1) if tile_match else "UNKNOWN"
+        max_retries = 5
+        page_num = 0
+        while next_url:
+            page_num += 1
+            data = None
+            last_err = None
+            for attempt in range(1, max_retries + 1):
+                try:
+                    resp = requests.get(next_url, timeout=(20, 120))
+                    status_code = getattr(resp, "status_code", None)
+                    if isinstance(status_code, int) and status_code in _RETRYABLE_HTTP_STATUS:
+                        last_err = requests.exceptions.HTTPError(
+                            f"HTTP {status_code}", response=resp
+                        )
+                        if attempt < max_retries:
+                            delay = _compute_retry_delay(resp, min(60, 5 * (2 ** (attempt - 1))))
+                            logging.warning(
+                                f"CDSE catalog page {page_num} returned HTTP {status_code} "
+                                f"(attempt {attempt}/{max_retries}); retrying in {delay:.1f}s..."
+                            )
+                            time.sleep(delay)
+                            continue
+                        break
 
-                    if geom is not None and not geom.IsEmpty():
-                        fp = item.get('GeoFootprint')
-                        if fp:
-                            try:
-                                fp_dict = fp.get('geometry', fp) if isinstance(fp, dict) else fp
-                                fp_geom = ogr.CreateGeometryFromJson(json.dumps(fp_dict) if isinstance(fp_dict, dict) else str(fp_dict))
-                                if fp_geom is not None and not fp_geom.Intersects(geom):
-                                    continue
-                            except Exception:
-                                pass
+                    resp.raise_for_status()
+                    data = resp.json()
+                    last_err = None
+                    break
+                except requests.exceptions.HTTPError as e:
+                    err_status = getattr(e.response, "status_code", None)
+                    if err_status in _RETRYABLE_HTTP_STATUS:
+                        last_err = e
+                        if attempt < max_retries:
+                            delay = _compute_retry_delay(e.response, min(60, 5 * (2 ** (attempt - 1))))
+                            logging.warning(
+                                f"CDSE catalog page {page_num} returned HTTP {err_status} "
+                                f"(attempt {attempt}/{max_retries}); retrying in {delay:.1f}s..."
+                            )
+                            time.sleep(delay)
+                            continue
+                        break
+                    logging.error(f"Non-retryable HTTP error querying CDSE catalog on page {page_num}: {e}")
+                    raise RuntimeError(f"CDSE OData catalog query failed on page {page_num}: {e}") from e
+                except (
+                    requests.exceptions.Timeout,
+                    requests.exceptions.ConnectionError,
+                    requests.exceptions.ChunkedEncodingError,
+                    ValueError,
+                ) as e:
+                    last_err = e
+                    if attempt < max_retries:
+                        delay = min(60, 5 * (2 ** (attempt - 1)))
+                        logging.warning(
+                            f"CDSE catalog page {page_num} error ({e}) "
+                            f"(attempt {attempt}/{max_retries}); retrying in {delay:.1f}s..."
+                        )
+                        time.sleep(delay)
 
-                    products.append({
-                        'id': item['Id'],
-                        'title': name,
-                        'size': item.get('ContentLength', 0),
-                        'tile': tile_name,
-                        'start_date': item.get('ContentDate', {}).get('Start', ''),
-                        'download_url': f"https://catalogue.dataspace.copernicus.eu/odata/v1/Products({item['Id']})/$value"
-                    })
-                next_url = data.get('@odata.nextLink')
-            return products
-        except Exception as e:
-            logging.error(f"Error querying CDSE: {e}")
-            return products
+            if data is None:
+                msg = f"CDSE OData catalog query failed on page {page_num} after {max_retries} attempts: {last_err}"
+                logging.error(msg)
+                raise RuntimeError(msg)
+
+            items = data.get('value', [])
+            for item in items:
+                name = item['Name']
+                tile_match = re.search(r'_T([0-9]{2}[A-Z]{3})_', name)
+                tile_name = tile_match.group(1) if tile_match else "UNKNOWN"
+
+                if geom is not None and not geom.IsEmpty():
+                    fp = item.get('GeoFootprint')
+                    if fp:
+                        try:
+                            fp_dict = fp.get('geometry', fp) if isinstance(fp, dict) else fp
+                            fp_geom = ogr.CreateGeometryFromJson(json.dumps(fp_dict) if isinstance(fp_dict, dict) else str(fp_dict))
+                            if fp_geom is not None and not fp_geom.Intersects(geom):
+                                continue
+                        except Exception:
+                            pass
+
+                products.append({
+                    'id': item['Id'],
+                    'title': name,
+                    'size': item.get('ContentLength', 0),
+                    'tile': tile_name,
+                    'start_date': item.get('ContentDate', {}).get('Start', ''),
+                    'download_url': f"https://catalogue.dataspace.copernicus.eu/odata/v1/Products({item['Id']})/$value"
+                })
+            logging.info(
+                f"  [CDSE CATALOG] Page {page_num}: +{len(items)} raw scenes ({len(products)} intersecting extent so far)"
+            )
+            next_url = data.get('@odata.nextLink')
+        return products
 
 
 def download_single_product(product: Dict, output_dir: Path, username: str, password: str) -> Optional[Path]:
@@ -289,53 +385,98 @@ def download_single_product(product: Dict, output_dir: Path, username: str, pass
     if zip_path.exists() and zip_path.stat().st_size >= product['size'] * 0.95 and product['size'] > 0:
         return zip_path
 
-    token = CDSETokenManager.get_token(username, password)
-    headers = {'Authorization': f'Bearer {token}'}
+    max_retries = 3
+    retry_delays = (3, 8)
 
-    download_url = product['download_url']
-    try:
-        # Step 1: Request with allow_redirects=False to catch the redirect and preserve Authorization header
-        resp = requests.get(download_url, headers=headers, allow_redirects=False, timeout=30)
-        
-        if resp.status_code == 401:
-            global _cached_token, _token_fetch_time
-            _cached_token = None
-            _token_fetch_time = 0
+    for attempt in range(1, max_retries + 1):
+        try:
             token = CDSETokenManager.get_token(username, password)
             headers = {'Authorization': f'Bearer {token}'}
-            resp = requests.get(download_url, headers=headers, allow_redirects=False, timeout=30)
+            download_url = product['download_url']
 
-        if resp.status_code in [301, 302, 303, 307, 308]:
-            redirect_url = resp.headers.get("Location")
-            if redirect_url:
-                resp = requests.get(redirect_url, headers=headers, stream=True, timeout=60)
+            # Step 1: Request with allow_redirects=False to catch the redirect and preserve Authorization header
+            resp = requests.get(download_url, headers=headers, allow_redirects=False, timeout=(20, 45))
 
-        resp.raise_for_status()
+            if resp.status_code == 401:
+                with _token_lock:
+                    global _cached_token, _token_fetch_time
+                    _cached_token = None
+                    _token_fetch_time = 0
+                token = CDSETokenManager.get_token(username, password)
+                headers = {'Authorization': f'Bearer {token}'}
+                resp = requests.get(download_url, headers=headers, allow_redirects=False, timeout=(20, 45))
 
-        total_size = int(resp.headers.get('content-length', product.get('size', 0)))
-        downloaded = 0
-        chunk_size = 1024 * 1024  # 1MB chunk
+            if resp.status_code in [301, 302, 303, 307, 308]:
+                redirect_url = resp.headers.get("Location")
+                if redirect_url:
+                    resp = requests.get(redirect_url, headers=headers, stream=True, timeout=(20, 120))
 
-        with open(str(zip_path), 'wb') as f:
-            for chunk in resp.iter_content(chunk_size=chunk_size):
-                if chunk:
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    if total_size > 0:
-                        pct = (downloaded / total_size) * 100
-                        mb_done = downloaded / (1024 * 1024)
-                        mb_tot = total_size / (1024 * 1024)
-                        sys.stdout.write(f"\r    Downloading: {mb_done:.1f}/{mb_tot:.1f} MB ({pct:.1f}%)    ")
-                        sys.stdout.flush()
-        print("")
-        return zip_path
-    except Exception as e:
-        print("")
-        logging.error(f"Download failed for {product['title']}: {e}")
-        if zip_path.exists():
-            try: zip_path.unlink()
-            except: pass
-        return None
+            status_code = getattr(resp, "status_code", None)
+            if isinstance(status_code, int) and status_code in _RETRYABLE_HTTP_STATUS:
+                raise requests.exceptions.HTTPError(
+                    f"HTTP {status_code} downloading {product['title']}", response=resp
+                )
+
+            resp.raise_for_status()
+
+            total_size = int(resp.headers.get('content-length', product.get('size', 0)))
+            downloaded = 0
+            chunk_size = 1024 * 1024  # 1MB chunk
+
+            with open(str(zip_path), 'wb') as f:
+                for chunk in resp.iter_content(chunk_size=chunk_size):
+                    if chunk:
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        if total_size > 0:
+                            pct = (downloaded / total_size) * 100
+                            mb_done = downloaded / (1024 * 1024)
+                            mb_tot = total_size / (1024 * 1024)
+                            sys.stdout.write(f"\r    Downloading: {mb_done:.1f}/{mb_tot:.1f} MB ({pct:.1f}%)    ")
+                            sys.stdout.flush()
+            print("")
+            return zip_path
+        except requests.exceptions.HTTPError as e:
+            print("")
+            if zip_path.exists():
+                try: zip_path.unlink()
+                except: pass
+            err_status = getattr(e.response, "status_code", None)
+            if err_status in _RETRYABLE_HTTP_STATUS and attempt < max_retries:
+                delay = _compute_retry_delay(e.response, retry_delays[attempt - 1])
+                logging.warning(
+                    f"Download HTTP {err_status} for {product['title']} (attempt {attempt}/{max_retries}); retrying in {delay:.1f}s..."
+                )
+                time.sleep(delay)
+                continue
+            logging.error(f"Download failed for {product['title']}: {e}")
+            return None
+        except (
+            requests.exceptions.Timeout,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.ChunkedEncodingError,
+        ) as e:
+            print("")
+            if zip_path.exists():
+                try: zip_path.unlink()
+                except: pass
+            if attempt < max_retries:
+                delay = retry_delays[attempt - 1]
+                logging.warning(
+                    f"Download error for {product['title']} ({e}) (attempt {attempt}/{max_retries}); retrying in {delay:.1f}s..."
+                )
+                time.sleep(delay)
+                continue
+            logging.error(f"Download failed for {product['title']} after {max_retries} attempts: {e}")
+            return None
+        except Exception as e:
+            print("")
+            logging.error(f"Download failed for {product['title']}: {e}")
+            if zip_path.exists():
+                try: zip_path.unlink()
+                except: pass
+            return None
+    return None
 
 
 def detect_boa_add_offset(safe_dir: Path) -> int:
@@ -447,6 +588,78 @@ def convert_safe_to_geotiff(safe_dir: Path, output_dest_dir: Path) -> bool:
     return success
 
 
+def _download_and_convert_products(
+    prods_to_process: List[Dict],
+    dest_s2_dir: Path,
+    username: str,
+    password: str,
+    dl_workers: int,
+    target_label: str,
+) -> None:
+    """Downloads and converts CDSE products in parallel, aborting Stage 1 if failures exceed safety thresholds."""
+    total_prods = len(prods_to_process)
+    proc_count = 0
+    failed_count = 0
+    prod_lock = threading.Lock()
+
+    def _worker_process_product(prod: dict):
+        nonlocal proc_count, failed_count
+        tile_upper = prod['tile'].upper()
+        stem_name = prod['title'][:-5] if prod['title'].endswith('.SAFE') else prod['title']
+        safe_name = prod['title'] if prod['title'].endswith('.SAFE') else f"{prod['title']}.SAFE"
+
+        dest_prod_tif_dir = dest_s2_dir / f"{tile_upper}_tif" / stem_name
+        tile_raw_dir = dest_s2_dir / tile_upper
+        tile_raw_dir.mkdir(parents=True, exist_ok=True)
+        unzipped_safe = tile_raw_dir / safe_name
+
+        if not unzipped_safe.exists():
+            zip_file = download_single_product(prod, tile_raw_dir, username, password)
+            if zip_file and zip_file.exists():
+                try:
+                    with ZipFile(str(zip_file), 'r') as z:
+                        z.extractall(str(tile_raw_dir))
+                    try: zip_file.unlink()
+                    except: pass
+                except BadZipfile:
+                    try: zip_file.unlink()
+                    except: pass
+
+        if unzipped_safe.exists():
+            ok = convert_safe_to_geotiff(unzipped_safe, dest_prod_tif_dir)
+            if ok:
+                try: shutil.rmtree(str(unzipped_safe))
+                except: pass
+            else:
+                logging.error(f"Failed converting SAFE to GeoTIFF: {unzipped_safe.name}")
+
+        check_b02 = dest_prod_tif_dir / f"{stem_name}_B02_20m.tif"
+        product_ok = check_b02.exists() and check_b02.stat().st_size > 1024
+
+        with prod_lock:
+            proc_count += 1
+            if not product_ok:
+                failed_count += 1
+            if proc_count % 5 == 0 or proc_count == total_prods:
+                pct = (proc_count / total_prods) * 100.0
+                logging.info(f"  [DOWNLOAD & CONVERSION] {proc_count}/{total_prods} products completed ({pct:.1f}%)")
+
+    with ThreadPoolExecutor(max_workers=dl_workers) as executor:
+        list(executor.map(_worker_process_product, prods_to_process))
+
+    if failed_count > 0:
+        logging.warning(
+            f"CDSE download/conversion finished with {failed_count}/{total_prods} failed products for {target_label}."
+        )
+        if failed_count == total_prods or (total_prods >= 4 and (failed_count / total_prods) > 0.25):
+            msg = (
+                f"Too many Sentinel-2 CDSE products failed for {target_label} "
+                f"({failed_count}/{total_prods} failed). Aborting Stage 1 to prevent incomplete Stage 2/3 processing."
+            )
+            logging.error(msg)
+            raise RuntimeError(msg)
+
+
 def process_orbit_cdse_s2(
     country_code: str,
     orbit_num: int,
@@ -518,12 +731,22 @@ def process_orbit_cdse_s2(
     # 2. Search CDSE API for any remaining products
     orbit_geom = get_s1_orbit_extent_geometry(country_code, orbit_num)
     if not orbit_geom:
-        logging.error(f"Cannot resolve spatial extent for {track_name}")
-        return
+        msg = f"Cannot resolve spatial extent for {track_name}"
+        logging.error(msg)
+        raise RuntimeError(msg)
 
     finder = Sentinel2FinderCDSE(username, password)
     products = finder.search_by_geometry(orbit_geom, start_date, end_date, cloud_cover)
     logging.info(f"Discovered {len(products)} Sentinel-2 products on CDSE intersecting {track_name}.")
+
+    if not products:
+        msg = (
+            f"CDSE catalog returned 0 Sentinel-2 products for {track_name} "
+            f"({start_date} to {end_date}, cloud_cover <= {cloud_cover}%). "
+            f"Aborting Stage 1 to prevent incomplete Stage 2/3 processing."
+        )
+        logging.error(msg)
+        raise RuntimeError(msg)
 
     # Filter out products already converted across shared S2 or orbit S2
     target_country_tiles = set(COUNTRY_MGRS_TILES.get(country_code.upper(), []))
@@ -562,49 +785,14 @@ def process_orbit_cdse_s2(
         logging.info(f"All Sentinel-2 products for {track_name} are already converted to GeoTIFF!")
         return
 
-    proc_count = 0
-    prod_lock = threading.Lock()
-
-    def _worker_process_product(prod: dict):
-        nonlocal proc_count
-        tile_upper = prod['tile'].upper()
-        stem_name = prod['title'][:-5] if prod['title'].endswith('.SAFE') else prod['title']
-        safe_name = prod['title'] if prod['title'].endswith('.SAFE') else f"{prod['title']}.SAFE"
-
-        dest_prod_tif_dir = dest_track_s2 / f"{tile_upper}_tif" / stem_name
-        tile_raw_dir = dest_track_s2 / tile_upper
-        tile_raw_dir.mkdir(parents=True, exist_ok=True)
-        unzipped_safe = tile_raw_dir / safe_name
-
-        if not unzipped_safe.exists():
-            zip_file = download_single_product(prod, tile_raw_dir, username, password)
-            if zip_file and zip_file.exists():
-                try:
-                    with ZipFile(str(zip_file), 'r') as z:
-                        z.extractall(str(tile_raw_dir))
-                    try: zip_file.unlink()
-                    except: pass
-                except BadZipfile:
-                    try: zip_file.unlink()
-                    except: pass
-
-        if unzipped_safe.exists():
-            ok = convert_safe_to_geotiff(unzipped_safe, dest_prod_tif_dir)
-            if ok:
-                try: shutil.rmtree(str(unzipped_safe))
-                except: pass
-            else:
-                logging.error(f"Failed converting SAFE to GeoTIFF: {unzipped_safe.name}")
-
-        with prod_lock:
-            proc_count += 1
-            if proc_count % 5 == 0 or proc_count == total_prods:
-                pct = (proc_count / total_prods) * 100.0
-                logging.info(f"  [DOWNLOAD & CONVERSION] {proc_count}/{total_prods} products completed ({pct:.1f}%)")
-
-    dl_workers = min(max_workers, 6)
-    with ThreadPoolExecutor(max_workers=dl_workers) as executor:
-        list(executor.map(_worker_process_product, prods_to_process))
+    _download_and_convert_products(
+        prods_to_process=prods_to_process,
+        dest_s2_dir=dest_track_s2,
+        username=username,
+        password=password,
+        dl_workers=min(max_workers, 6),
+        target_label=track_name,
+    )
 
     logging.info(f"SUCCESS: CDSE S2 download & conversion completed for track {track_name}!")
 
@@ -693,8 +881,9 @@ def process_country_cdse_s2(
     # 2. Search CDSE API for country products
     country_geom = get_country_extent_geometry(country_code)
     if not country_geom:
-        logging.error(f"Cannot get bounding geometry for country {country_code}")
-        return
+        msg = f"Cannot get bounding geometry for country {country_code}"
+        logging.error(msg)
+        raise RuntimeError(msg)
 
     finder = Sentinel2FinderCDSE(username, password)
     logging.info(f"Searching Sentinel-2 products for {country_code} in CDSE catalog...")
@@ -702,8 +891,13 @@ def process_country_cdse_s2(
     logging.info(f"Found {len(products)} Sentinel-2 scenes for country {country_code}.")
 
     if not products:
-        logging.warning(f"No Sentinel-2 products found for {country_code}.")
-        return
+        msg = (
+            f"CDSE catalog returned 0 Sentinel-2 products for {country_code} "
+            f"({start_date} to {end_date}, cloud_cover <= {cloud_cover}%). "
+            f"Aborting Stage 1 to prevent incomplete Stage 2/3 processing."
+        )
+        logging.error(msg)
+        raise RuntimeError(msg)
 
     # Filter scenes to target country MGRS tiles if defined, and check existing converted GeoTIFFs
     target_tiles = set(COUNTRY_MGRS_TILES.get(country_code.upper(), []))
@@ -737,49 +931,14 @@ def process_country_cdse_s2(
         logging.info(f"All Sentinel-2 products for country {country_code} are already converted!")
         return
 
-    proc_count = 0
-    lock = threading.Lock()
-
-    def _worker_process_product(prod: dict):
-        nonlocal proc_count
-        tile_upper = prod['tile'].upper()
-        stem_name = prod['title'][:-5] if prod['title'].endswith('.SAFE') else prod['title']
-        safe_name = prod['title'] if prod['title'].endswith('.SAFE') else f"{prod['title']}.SAFE"
-
-        dest_prod_tif_dir = dest_country_s2 / f"{tile_upper}_tif" / stem_name
-        tile_raw_dir = dest_country_s2 / tile_upper
-        tile_raw_dir.mkdir(parents=True, exist_ok=True)
-        unzipped_safe = tile_raw_dir / safe_name
-
-        if not unzipped_safe.exists():
-            zip_file = download_single_product(prod, tile_raw_dir, username, password)
-            if zip_file and zip_file.exists():
-                try:
-                    with ZipFile(str(zip_file), 'r') as z:
-                        z.extractall(str(tile_raw_dir))
-                    try: zip_file.unlink()
-                    except: pass
-                except BadZipfile:
-                    try: zip_file.unlink()
-                    except: pass
-
-        if unzipped_safe.exists():
-            ok = convert_safe_to_geotiff(unzipped_safe, dest_prod_tif_dir)
-            if ok:
-                try: shutil.rmtree(str(unzipped_safe))
-                except: pass
-            else:
-                logging.error(f"Failed converting SAFE to GeoTIFF: {unzipped_safe.name}")
-
-        with lock:
-            proc_count += 1
-            if proc_count % 5 == 0 or proc_count == total_prods:
-                pct = (proc_count / total_prods) * 100.0
-                logging.info(f"  [DOWNLOAD & CONVERSION] {proc_count}/{total_prods} products completed ({pct:.1f}%)")
-
-    dl_workers = min(max_workers, 8)
-    with ThreadPoolExecutor(max_workers=dl_workers) as executor:
-        list(executor.map(_worker_process_product, tasks))
+    _download_and_convert_products(
+        prods_to_process=tasks,
+        dest_s2_dir=dest_country_s2,
+        username=username,
+        password=password,
+        dl_workers=min(max_workers, 8),
+        target_label=country_code,
+    )
 
     logging.info(f"SUCCESS: CDSE S2 download & conversion completed for country {country_code}!\n")
 

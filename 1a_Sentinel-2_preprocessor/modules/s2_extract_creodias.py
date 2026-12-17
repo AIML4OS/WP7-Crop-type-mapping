@@ -23,6 +23,7 @@ import re
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -353,8 +354,13 @@ def _extract_active_s1_raster_footprint(s1_tif_path: Path, target_epsg: int = 43
         return None
 
 
+_RETRYABLE_HTTP_STATUS = {429, 500, 502, 503, 504}
+
+
 def _query_s1_orbit_swath_from_cdse(country_geom_4326: ogr.Geometry, orbit_num: int) -> Optional[ogr.Geometry]:
     """Queries CDSE OData for Sentinel-1 IW_GRDH_1S footprints of relativeOrbitNumber over the country."""
+    max_attempts = 4
+    retry_delays = (2, 5, 10)
     try:
         env = country_geom_4326.GetEnvelope()
         wkt = (
@@ -370,8 +376,49 @@ def _query_s1_orbit_swath_from_cdse(country_geom_4326: ogr.Geometry, orbit_num: 
         )
         url = f"https://catalogue.dataspace.copernicus.eu/odata/v1/Products?$filter={urllib.parse.quote(flt)}&$top=200"
         req = urllib.request.Request(url, headers={"User-Agent": "AIML-CropMapper/1.0"})
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+
+        data = None
+        last_err = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                with urllib.request.urlopen(req, timeout=45) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                last_err = None
+                break
+            except urllib.error.HTTPError as e:
+                last_err = e
+                code = getattr(e, "code", None)
+                if code not in _RETRYABLE_HTTP_STATUS or attempt == max_attempts:
+                    logging.warning(
+                        f"CDSE S1 swath query for orbit {orbit_num} failed with HTTP {code} "
+                        f"(attempt {attempt}/{max_attempts}): {e}"
+                    )
+                    break
+                delay = retry_delays[attempt - 1]
+                logging.warning(
+                    f"CDSE S1 swath query for orbit {orbit_num} returned HTTP {code} "
+                    f"(attempt {attempt}/{max_attempts}); retrying in {delay}s..."
+                )
+                time.sleep(delay)
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+                last_err = e
+                if attempt == max_attempts:
+                    logging.warning(
+                        f"CDSE S1 swath query for orbit {orbit_num} failed after {max_attempts} attempts: {e}"
+                    )
+                    break
+                delay = retry_delays[attempt - 1]
+                logging.warning(
+                    f"CDSE S1 swath query for orbit {orbit_num} error ({e}) "
+                    f"(attempt {attempt}/{max_attempts}); retrying in {delay}s..."
+                )
+                time.sleep(delay)
+
+        if data is None:
+            if last_err is not None:
+                logging.warning(f"Could not retrieve CDSE S1 swath geometry for orbit {orbit_num}: {last_err}")
+            return None
+
         swath_union = ogr.Geometry(ogr.wkbMultiPolygon)
         for item in data.get("value", []):
             fp = item.get("GeoFootprint")
@@ -393,8 +440,8 @@ def _query_s1_orbit_swath_from_cdse(country_geom_4326: ogr.Geometry, orbit_num: 
                 unioned = swath_union.UnionCascaded()
             if unioned is not None and not unioned.IsEmpty():
                 return unioned.MakeValid()
-    except Exception:
-        pass
+    except Exception as e:
+        logging.warning(f"Unexpected error querying CDSE S1 swath geometry for orbit {orbit_num}: {e}")
     return None
 
 
