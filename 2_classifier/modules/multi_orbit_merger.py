@@ -33,10 +33,11 @@ import argparse
 import math
 import os
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 import json
 import numpy as np
 from osgeo import gdal
+from scipy.spatial import cKDTree
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 import geopandas as gpd
@@ -278,7 +279,122 @@ def discover_tracks(base_dir: Path, prefix: str, suffix: str = ""):
                     
     return tracks
 
-def run_merge_for_country(country: str, seg_mode: str = 'slic', suffix: str = '', method: str = 'confidence'):
+def _extract_xy_coords(gdf) -> Tuple[np.ndarray, np.ndarray]:
+    """Extracts point or centroid (x, y) coordinates from a GeoDataFrame."""
+    if gdf is None or len(gdf) == 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    geom = gdf.geometry
+    if geom.geom_type.eq('Point').all():
+        return geom.x.to_numpy(dtype=np.float64), geom.y.to_numpy(dtype=np.float64)
+    cent = geom.centroid
+    return cent.x.to_numpy(dtype=np.float64), cent.y.to_numpy(dtype=np.float64)
+
+
+def filter_cross_orbit_validation_leakage(
+    ctrl_gdf,
+    learn_gdfs: Optional[List] = None,
+    target_crs=None,
+    tolerance_m: float = 1.0,
+) -> Tuple[object, int, int]:
+    """
+    Deduplicates merged per-orbit validation samples and excludes any point that
+    appeared in an overlapping orbit's training ('learn') set.
+
+    Returns:
+        (filtered_ctrl_gdf_in_target_crs, duplicates_dropped, cross_orbit_leaked_excluded)
+    """
+    if ctrl_gdf is None or len(ctrl_gdf) == 0:
+        return ctrl_gdf, 0, 0
+
+    ctrl_proj = ctrl_gdf.to_crs(target_crs) if (ctrl_gdf.crs and target_crs) else ctrl_gdf.copy()
+    is_geo = bool(ctrl_proj.crs is not None and ctrl_proj.crs.is_geographic)
+    round_dec = 6 if is_geo else 1
+    tol = 1e-5 if is_geo else float(tolerance_m)
+
+    before_len = len(ctrl_proj)
+    cx, cy = _extract_xy_coords(ctrl_proj)
+    seen_keys = set()
+    keep_mask = []
+    for xv, yv in zip(cx, cy):
+        if np.isnan(xv) or np.isnan(yv):
+            keep_mask.append(False)
+            continue
+        key = (round(float(xv), round_dec), round(float(yv), round_dec))
+        if key in seen_keys:
+            keep_mask.append(False)
+        else:
+            seen_keys.add(key)
+            keep_mask.append(True)
+
+    ctrl_dedup = ctrl_proj.loc[keep_mask].reset_index(drop=True)
+    dup_dropped = int(before_len - len(ctrl_dedup))
+    if len(ctrl_dedup) == 0 or not learn_gdfs:
+        return ctrl_dedup, dup_dropped, 0
+
+    learn_xy_chunks = []
+    for lgdf in learn_gdfs:
+        if lgdf is None or len(lgdf) == 0:
+            continue
+        lgdf_proj = lgdf.to_crs(target_crs) if (lgdf.crs and target_crs) else lgdf
+        lx, ly = _extract_xy_coords(lgdf_proj)
+        valid_l = (~np.isnan(lx)) & (~np.isnan(ly))
+        if np.any(valid_l):
+            learn_xy_chunks.append(np.column_stack([lx[valid_l], ly[valid_l]]))
+
+    if not learn_xy_chunks:
+        return ctrl_dedup, dup_dropped, 0
+
+    learn_xy = np.vstack(learn_xy_chunks)
+    clean_cx, clean_cy = _extract_xy_coords(ctrl_dedup)
+    ctrl_xy = np.column_stack([clean_cx, clean_cy])
+
+    tree = cKDTree(learn_xy)
+    dists, _ = tree.query(ctrl_xy, k=1)
+    leaked_mask = dists <= tol
+    leaked_count = int(np.sum(leaked_mask))
+
+    if leaked_count == 0:
+        return ctrl_dedup, dup_dropped, 0
+
+    clean_ctrl = ctrl_dedup.loc[~leaked_mask].reset_index(drop=True)
+    if len(clean_ctrl) == 0:
+        print(
+            "  [WARNING] All merged validation points overlapped per-orbit learn sets; "
+            "retaining deduplicated control points to avoid empty validation set."
+        )
+        return ctrl_dedup, dup_dropped, 0
+
+    return clean_ctrl, dup_dropped, leaked_count
+
+
+def _find_track_sample_shapefile(
+    base_dir: Path,
+    tr: str,
+    kind: str,
+    suffix: str,
+    seg_mode: str,
+) -> Optional[Path]:
+    """Resolves per-track 'control' or 'learn' shapefile across standard and legacy layouts."""
+    sanitized = tr.replace('/', '_')
+    candidates = [
+        base_dir / tr / '2_classification' / '1_samples_and_features' / f"{sanitized}_{kind}{suffix}.shp",
+        base_dir / tr / '2_classification' / '1_samples_and_features' / f"{kind}{suffix}.shp",
+        base_dir / tr / '2_classification' / '1_samples_and_features' / f"{sanitized}_{kind}_{seg_mode}.shp",
+        base_dir / tr / '2_classification' / '1_samples_and_features' / f"{kind}_{seg_mode}.shp",
+        base_dir / tr / 'classification_results' / 'samples' / f"{kind}{suffix}.shp",
+        base_dir / tr / 'classification_results' / 'samples' / f"{kind}_{seg_mode}.shp",
+        base_dir / tr / 'classification_results' / 'samples' / f"{kind}.shp",
+    ]
+    return next((c for c in candidates if c.exists()), None)
+
+
+def run_merge_for_country(
+    country: str,
+    seg_mode: str = 'slic',
+    suffix: str = '',
+    method: str = 'confidence',
+    metrics_only: bool = False,
+):
     prefix = country.upper()
     base_dir = Path(os.environ.get("AIML_WORKING_DIR", str(_PROJECT_ROOT / "workingDirs")))
     aux_dir = Path(os.environ.get("AIML_AUX_DIR", str(_PROJECT_ROOT / "auxiliary_files")))
@@ -320,249 +436,256 @@ def run_merge_for_country(country: str, seg_mode: str = 'slic', suffix: str = ''
 
     print(f"Discovered tracks for {prefix}: {[t for t,_,_,_ in tracks]}")
 
-    # --- compute union extent & grid ---------------------------------------
-    ds0   = gdal.Open(str(tracks[0][2]))
-    proj  = ds0.GetProjection()
-    gt0   = ds0.GetGeoTransform()
-    resX, resY = gt0[1], abs(gt0[5])
-
-    extents = []
-    for _, _, cls_fp, _ in tracks:
-        ds = gdal.Open(str(cls_fp))
-        gt = ds.GetGeoTransform()
-        c, r = ds.RasterXSize, ds.RasterYSize
-        minX = gt[0]
-        maxY = gt[3]
-        maxX = gt[0] + c * gt[1]
-        minY = gt[3] + r * gt[5]
-        extents.append((minX, maxY, maxX, minY))
-
-    minX = min(e[0] for e in extents)
-    maxY = max(e[1] for e in extents)
-    maxX = max(e[2] for e in extents)
-    minY = min(e[3] for e in extents)
-
-    cols = int(np.ceil((maxX - minX) / resX))
-    rows = int(np.ceil((maxY - minY) / resY))
-    gt_global = (minX, resX, 0, maxY, 0, -resY)
-
-    print(f"Global mosaic: {cols} cols × {rows} rows")
-
-    # --- warp and stack using VRTs to avoid OOM ------------------------------
-    ds_cls_list = []
-    ds_conf_list = []
-    nodata_vals = []
-    
-    for tr, country, cls_fp, conf_fp in tracks:
-        # classification VRT
-        vrt_cls = gdal.Warp(
-            '', str(cls_fp), format='VRT',
-            width=cols, height=rows,
-            outputBounds=(minX, minY, maxX, maxY),
-            dstSRS=proj,
-            resampleAlg=gdal.GRA_NearestNeighbour
-        )
-        ds_cls_list.append(vrt_cls)
-        nodata_vals.append(vrt_cls.GetRasterBand(1).GetNoDataValue())
-
-        # confidence VRT
-        vrt_conf = gdal.Warp(
-            '', str(conf_fp), format='VRT',
-            width=cols, height=rows,
-            outputBounds=(minX, minY, maxX, maxY),
-            dstSRS=proj,
-            resampleAlg=gdal.GRA_NearestNeighbour
-        )
-        ds_conf_list.append(vrt_conf)
-
-    # --- Prepare output files (National Crop Map + National Confidence Map) ---
     base_tr, base_country, _, _ = tracks[0]
     out_dir = base_dir / base_country / 'national_products'
     out_dir.mkdir(parents=True, exist_ok=True)
     out_tif = out_dir / f"{base_country}_national_crop_map{suffix}.tif"
     out_conf_tif = out_dir / f"{base_country}_national_confidence{suffix}.tif"
-    
-    drv = gdal.GetDriverByName('GTiff')
-    ds_out = drv.Create(str(out_tif), cols, rows, 1, gdal.GDT_Int32, 
-                        options=['COMPRESS=ZSTD', 'PREDICTOR=2', 'ZSTD_LEVEL=3', 'TILED=YES', 'BIGTIFF=YES', 'NUM_THREADS=ALL_CPUS'])
-    ds_out.SetGeoTransform(gt_global)
-    ds_out.SetProjection(proj)
-    band_out = ds_out.GetRasterBand(1)
-    band_out.SetNoDataValue(0)
 
-    ds_conf_out = drv.Create(str(out_conf_tif), cols, rows, 1, gdal.GDT_Float32,
-                             options=['COMPRESS=ZSTD', 'PREDICTOR=3', 'ZSTD_LEVEL=3', 'TILED=YES', 'BIGTIFF=YES', 'NUM_THREADS=ALL_CPUS'])
-    ds_conf_out.SetGeoTransform(gt_global)
-    ds_conf_out.SetProjection(proj)
-    band_conf_out = ds_conf_out.GetRasterBand(1)
-    band_conf_out.SetNoDataValue(0.0)
+    tile_size = 4096
+    ds_cls_list = None
+    ds_conf_list = None
+    ds_conf_out = None
+    ds0 = None
 
-    # Precompute smooth cross-track swath-edge feather weights (at 1/16 overview scale)
-    # so noisy outer range edges of an orbit yield smoothly to central-swath pixels of adjacent orbits
-    ov_scale = 16
-    ov_cols = max(64, int(math.ceil(cols / ov_scale)))
-    ov_rows = max(64, int(math.ceil(rows / ov_scale)))
-    orbit_edge_weights_ov = []
-    if len(tracks) >= 2:
-        from scipy.ndimage import distance_transform_edt
-        feather_ov_px = 16.0  # ~2.5 km smooth cosine taper at outer swath boundaries
-        for i in range(len(tracks)):
-            try:
-                ov_cls = ds_cls_list[i].GetRasterBand(1).ReadAsArray(0, 0, cols, rows, ov_cols, ov_rows)
-                nod = nodata_vals[i]
-                if ov_cls is not None:
-                    valid_ov = (ov_cls > 0) & (ov_cls != nod if nod is not None else True)
-                    swath_hull = np.zeros_like(valid_ov, dtype=bool)
-                    for r_idx in range(ov_rows):
-                        v_x = np.where(valid_ov[r_idx])[0]
-                        if len(v_x) > 0:
-                            swath_hull[r_idx, v_x[0]:v_x[-1] + 1] = True
-                    if np.any(swath_hull):
-                        dist_ov = distance_transform_edt(swath_hull).astype(np.float32)
-                        u_ramp = np.clip(dist_ov / feather_ov_px, 0.0, 1.0)
-                        w_ov = (0.25 + 0.75 * (0.5 - 0.5 * np.cos(np.pi * u_ramp))).astype(np.float32)
-                        orbit_edge_weights_ov.append(w_ov)
+    if metrics_only:
+        if not out_tif.exists():
+            raise FileNotFoundError(
+                f"Cannot run --metrics_only: national crop map not found at {out_tif}. Run full merge first."
+            )
+        print(f"Metrics-only mode enabled: reading existing national crop map {out_tif}")
+        ds_out = gdal.Open(str(out_tif), gdal.GA_ReadOnly)
+        if ds_out is None:
+            raise RuntimeError(f"Failed to open existing national crop map: {out_tif}")
+        proj = ds_out.GetProjection()
+        gt_global = ds_out.GetGeoTransform()
+        cols, rows = ds_out.RasterXSize, ds_out.RasterYSize
+        band_out = ds_out.GetRasterBand(1)
+        print(f"Existing national mosaic: {cols} cols × {rows} rows")
+    else:
+        # --- compute union extent & grid ---------------------------------------
+        ds0   = gdal.Open(str(tracks[0][2]))
+        proj  = ds0.GetProjection()
+        gt0   = ds0.GetGeoTransform()
+        resX, resY = gt0[1], abs(gt0[5])
+
+        extents = []
+        for _, _, cls_fp, _ in tracks:
+            ds = gdal.Open(str(cls_fp))
+            gt = ds.GetGeoTransform()
+            c, r = ds.RasterXSize, ds.RasterYSize
+            minX = gt[0]
+            maxY = gt[3]
+            maxX = gt[0] + c * gt[1]
+            minY = gt[3] + r * gt[5]
+            extents.append((minX, maxY, maxX, minY))
+
+        minX = min(e[0] for e in extents)
+        maxY = max(e[1] for e in extents)
+        maxX = max(e[2] for e in extents)
+        minY = min(e[3] for e in extents)
+
+        cols = int(np.ceil((maxX - minX) / resX))
+        rows = int(np.ceil((maxY - minY) / resY))
+        gt_global = (minX, resX, 0, maxY, 0, -resY)
+
+        print(f"Global mosaic: {cols} cols × {rows} rows")
+
+        # --- warp and stack using VRTs to avoid OOM ------------------------------
+        ds_cls_list = []
+        ds_conf_list = []
+        nodata_vals = []
+
+        for tr, country, cls_fp, conf_fp in tracks:
+            # classification VRT
+            vrt_cls = gdal.Warp(
+                '', str(cls_fp), format='VRT',
+                width=cols, height=rows,
+                outputBounds=(minX, minY, maxX, maxY),
+                dstSRS=proj,
+                resampleAlg=gdal.GRA_NearestNeighbour
+            )
+            ds_cls_list.append(vrt_cls)
+            nodata_vals.append(vrt_cls.GetRasterBand(1).GetNoDataValue())
+
+            # confidence VRT
+            vrt_conf = gdal.Warp(
+                '', str(conf_fp), format='VRT',
+                width=cols, height=rows,
+                outputBounds=(minX, minY, maxX, maxY),
+                dstSRS=proj,
+                resampleAlg=gdal.GRA_NearestNeighbour
+            )
+            ds_conf_list.append(vrt_conf)
+
+        # --- Prepare output files (National Crop Map + National Confidence Map) ---
+        drv = gdal.GetDriverByName('GTiff')
+        ds_out = drv.Create(str(out_tif), cols, rows, 1, gdal.GDT_Int32,
+                            options=['COMPRESS=ZSTD', 'PREDICTOR=2', 'ZSTD_LEVEL=3', 'TILED=YES', 'BIGTIFF=YES', 'NUM_THREADS=ALL_CPUS'])
+        ds_out.SetGeoTransform(gt_global)
+        ds_out.SetProjection(proj)
+        band_out = ds_out.GetRasterBand(1)
+        band_out.SetNoDataValue(0)
+
+        ds_conf_out = drv.Create(str(out_conf_tif), cols, rows, 1, gdal.GDT_Float32,
+                                 options=['COMPRESS=ZSTD', 'PREDICTOR=3', 'ZSTD_LEVEL=3', 'TILED=YES', 'BIGTIFF=YES', 'NUM_THREADS=ALL_CPUS'])
+        ds_conf_out.SetGeoTransform(gt_global)
+        ds_conf_out.SetProjection(proj)
+        band_conf_out = ds_conf_out.GetRasterBand(1)
+        band_conf_out.SetNoDataValue(0.0)
+
+        # Precompute smooth cross-track swath-edge feather weights (at 1/16 overview scale)
+        # so noisy outer range edges of an orbit yield smoothly to central-swath pixels of adjacent orbits
+        ov_scale = 16
+        ov_cols = max(64, int(math.ceil(cols / ov_scale)))
+        ov_rows = max(64, int(math.ceil(rows / ov_scale)))
+        orbit_edge_weights_ov = []
+        if len(tracks) >= 2:
+            from scipy.ndimage import distance_transform_edt
+            feather_ov_px = 16.0  # ~2.5 km smooth cosine taper at outer swath boundaries
+            for i in range(len(tracks)):
+                try:
+                    ov_cls = ds_cls_list[i].GetRasterBand(1).ReadAsArray(0, 0, cols, rows, ov_cols, ov_rows)
+                    nod = nodata_vals[i]
+                    if ov_cls is not None:
+                        valid_ov = (ov_cls > 0) & (ov_cls != nod if nod is not None else True)
+                        swath_hull = np.zeros_like(valid_ov, dtype=bool)
+                        for r_idx in range(ov_rows):
+                            v_x = np.where(valid_ov[r_idx])[0]
+                            if len(v_x) > 0:
+                                swath_hull[r_idx, v_x[0]:v_x[-1] + 1] = True
+                        if np.any(swath_hull):
+                            dist_ov = distance_transform_edt(swath_hull).astype(np.float32)
+                            u_ramp = np.clip(dist_ov / feather_ov_px, 0.0, 1.0)
+                            w_ov = (0.25 + 0.75 * (0.5 - 0.5 * np.cos(np.pi * u_ramp))).astype(np.float32)
+                            orbit_edge_weights_ov.append(w_ov)
+                        else:
+                            orbit_edge_weights_ov.append(np.ones((ov_rows, ov_cols), dtype=np.float32))
                     else:
                         orbit_edge_weights_ov.append(np.ones((ov_rows, ov_cols), dtype=np.float32))
-                else:
+                except Exception:
                     orbit_edge_weights_ov.append(np.ones((ov_rows, ov_cols), dtype=np.float32))
-            except Exception:
-                orbit_edge_weights_ov.append(np.ones((ov_rows, ov_cols), dtype=np.float32))
 
-    # --- Block by block processing ------------------------------------------
-    gdal.SetCacheMax(4 * 1024 * 1024 * 1024)
-    tile_size = 4096
-    print("Merging tracks block-by-block with swath-edge feathering to conserve memory...")
-    
-    for y in range(0, rows, tile_size):
-        for x in range(0, cols, tile_size):
-            xsize = min(tile_size, cols - x)
-            ysize = min(tile_size, rows - y)
-            
-            c_stack = []
-            cf_stack = []
-            raw_cf_stack = []
-            
-            ov_y_idx = np.clip((np.arange(y, y + ysize) * ov_rows) // max(rows, 1), 0, ov_rows - 1)
-            ov_x_idx = np.clip((np.arange(x, x + xsize) * ov_cols) // max(cols, 1), 0, ov_cols - 1)
+        # --- Block by block processing ------------------------------------------
+        gdal.SetCacheMax(4 * 1024 * 1024 * 1024)
+        print("Merging tracks block-by-block with swath-edge feathering to conserve memory...")
 
-            for i in range(len(tracks)):
-                c_arr = ds_cls_list[i].GetRasterBand(1).ReadAsArray(x, y, xsize, ysize)
-                cf_arr = ds_conf_list[i].GetRasterBand(1).ReadAsArray(x, y, xsize, ysize).astype(np.float32)
-                nod = nodata_vals[i]
-                
-                if nod is not None:
-                    cf_arr[c_arr == nod] = np.nan
-                    c_arr = np.where(c_arr == nod, 0, c_arr).astype(np.int32)
+        for y in range(0, rows, tile_size):
+            for x in range(0, cols, tile_size):
+                xsize = min(tile_size, cols - x)
+                ysize = min(tile_size, rows - y)
+
+                c_stack = []
+                cf_stack = []
+                raw_cf_stack = []
+
+                ov_y_idx = np.clip((np.arange(y, y + ysize) * ov_rows) // max(rows, 1), 0, ov_rows - 1)
+                ov_x_idx = np.clip((np.arange(x, x + xsize) * ov_cols) // max(cols, 1), 0, ov_cols - 1)
+
+                for i in range(len(tracks)):
+                    c_arr = ds_cls_list[i].GetRasterBand(1).ReadAsArray(x, y, xsize, ysize)
+                    cf_arr = ds_conf_list[i].GetRasterBand(1).ReadAsArray(x, y, xsize, ysize).astype(np.float32)
+                    nod = nodata_vals[i]
+
+                    if nod is not None:
+                        cf_arr[c_arr == nod] = np.nan
+                        c_arr = np.where(c_arr == nod, 0, c_arr).astype(np.int32)
+                    else:
+                        c_arr = c_arr.astype(np.int32)
+                    cf_arr[c_arr <= 0] = np.nan
+                    raw_cf_stack.append(np.where(np.isnan(cf_arr), 0.0, cf_arr))
+
+                    if orbit_edge_weights_ov:
+                        w_sub = orbit_edge_weights_ov[i][ov_y_idx[:, None], ov_x_idx[None, :]]
+                        cf_weighted = cf_arr * w_sub
+                    else:
+                        cf_weighted = cf_arr
+
+                    c_stack.append(c_arr)
+                    cf_stack.append(cf_weighted)
+
+                c_stack = np.stack(c_stack, axis=0)
+                cf_stack = np.stack(cf_stack, axis=0)
+                raw_cf_stack = np.stack(raw_cf_stack, axis=0)
+
+                method_norm = (method or 'confidence').lower()
+                if method_norm == 'priority':
+                    # First valid non-zero prediction in track order wins
+                    valid_m = (c_stack > 0) & (~np.isnan(cf_stack))
+                    idx = np.argmax(valid_m, axis=0)
+                    final_block = np.take_along_axis(c_stack, idx[None, :, :], axis=0)[0]
+                    final_conf_block = np.take_along_axis(raw_cf_stack, idx[None, :, :], axis=0)[0]
+                    no_valid = ~np.any(valid_m, axis=0)
+                    final_block[no_valid] = 0
+                    final_conf_block[no_valid] = 0.0
+                elif method_norm == 'majority':
+                    # Majority vote across overlapping orbits, with max-confidence tie-breaking
+                    cf_clean = np.where(np.isnan(cf_stack), -np.inf, cf_stack)
+                    idx_conf = np.argmax(cf_clean, axis=0)
+                    final_block = np.take_along_axis(c_stack, idx_conf[None, :, :], axis=0)[0]
+                    final_conf_block = np.take_along_axis(raw_cf_stack, idx_conf[None, :, :], axis=0)[0]
+                    no_valid = np.all(np.isneginf(cf_clean), axis=0)
+                    final_block[no_valid] = 0
+                    final_conf_block[no_valid] = 0.0
+                    valid_counts = np.sum(c_stack > 0, axis=0)
+                    overlap_mask = valid_counts >= 2
+                    if np.any(overlap_mask):
+                        ov_classes = c_stack[:, overlap_mask]  # (K, N_ov)
+                        ov_confs = np.where(np.isnan(cf_stack[:, overlap_mask]), 0.0, cf_stack[:, overlap_mask])
+                        ov_raw_confs = raw_cf_stack[:, overlap_mask]
+                        u_classes = [int(u) for u in np.unique(ov_classes) if u > 0]
+                        if len(u_classes) > 1:
+                            best_cls = np.zeros(ov_classes.shape[1], dtype=np.int32)
+                            best_conf = np.zeros(ov_classes.shape[1], dtype=np.float32)
+                            best_score = np.full(ov_classes.shape[1], -1.0, dtype=np.float32)
+                            for uc in u_classes:
+                                m_uc = (ov_classes == uc)
+                                # Score combines vote count (primary) + edge-weighted confidence (tie-breaker in [0, 1])
+                                score_uc = np.sum(m_uc, axis=0).astype(np.float32) + np.max(np.where(m_uc, ov_confs, 0.0), axis=0) * 0.99
+                                better = score_uc > best_score
+                                best_score[better] = score_uc[better]
+                                best_cls[better] = uc
+                                best_conf[better] = np.max(np.where(m_uc, ov_raw_confs, 0.0), axis=0)[better]
+                            final_block[overlap_mask] = best_cls
+                            final_conf_block[overlap_mask] = best_conf
                 else:
-                    c_arr = c_arr.astype(np.int32)
-                cf_arr[c_arr <= 0] = np.nan
-                raw_cf_stack.append(np.where(np.isnan(cf_arr), 0.0, cf_arr))
+                    # Default: pixel-wise maximum edge-feathered confidence selection ('confidence')
+                    cf_stack[np.isnan(cf_stack)] = -np.inf
+                    idx = np.argmax(cf_stack, axis=0)
+                    final_block = np.take_along_axis(c_stack, idx[None, :, :], axis=0)[0]
+                    final_conf_block = np.take_along_axis(raw_cf_stack, idx[None, :, :], axis=0)[0]
+                    no_valid = np.all(np.isneginf(cf_stack), axis=0)
+                    final_block[no_valid] = 0
+                    final_conf_block[no_valid] = 0.0
 
-                if orbit_edge_weights_ov:
-                    w_sub = orbit_edge_weights_ov[i][ov_y_idx[:, None], ov_x_idx[None, :]]
-                    cf_weighted = cf_arr * w_sub
-                else:
-                    cf_weighted = cf_arr
-                    
-                c_stack.append(c_arr)
-                cf_stack.append(cf_weighted)
-                
-            c_stack = np.stack(c_stack, axis=0)
-            cf_stack = np.stack(cf_stack, axis=0)
-            raw_cf_stack = np.stack(raw_cf_stack, axis=0)
+                band_out.WriteArray(final_block, x, y)
+                band_conf_out.WriteArray(final_conf_block, x, y)
 
-            method_norm = (method or 'confidence').lower()
-            if method_norm == 'priority':
-                # First valid non-zero prediction in track order wins
-                valid_m = (c_stack > 0) & (~np.isnan(cf_stack))
-                idx = np.argmax(valid_m, axis=0)
-                final_block = np.take_along_axis(c_stack, idx[None, :, :], axis=0)[0]
-                final_conf_block = np.take_along_axis(raw_cf_stack, idx[None, :, :], axis=0)[0]
-                no_valid = ~np.any(valid_m, axis=0)
-                final_block[no_valid] = 0
-                final_conf_block[no_valid] = 0.0
-            elif method_norm == 'majority':
-                # Majority vote across overlapping orbits, with max-confidence tie-breaking
-                cf_clean = np.where(np.isnan(cf_stack), -np.inf, cf_stack)
-                idx_conf = np.argmax(cf_clean, axis=0)
-                final_block = np.take_along_axis(c_stack, idx_conf[None, :, :], axis=0)[0]
-                final_conf_block = np.take_along_axis(raw_cf_stack, idx_conf[None, :, :], axis=0)[0]
-                no_valid = np.all(np.isneginf(cf_clean), axis=0)
-                final_block[no_valid] = 0
-                final_conf_block[no_valid] = 0.0
-                valid_counts = np.sum(c_stack > 0, axis=0)
-                overlap_mask = valid_counts >= 2
-                if np.any(overlap_mask):
-                    ov_classes = c_stack[:, overlap_mask]  # (K, N_ov)
-                    ov_confs = np.where(np.isnan(cf_stack[:, overlap_mask]), 0.0, cf_stack[:, overlap_mask])
-                    ov_raw_confs = raw_cf_stack[:, overlap_mask]
-                    u_classes = [int(u) for u in np.unique(ov_classes) if u > 0]
-                    if len(u_classes) > 1:
-                        best_cls = np.zeros(ov_classes.shape[1], dtype=np.int32)
-                        best_conf = np.zeros(ov_classes.shape[1], dtype=np.float32)
-                        best_score = np.full(ov_classes.shape[1], -1.0, dtype=np.float32)
-                        for uc in u_classes:
-                            m_uc = (ov_classes == uc)
-                            # Score combines vote count (primary) + edge-weighted confidence (tie-breaker in [0, 1])
-                            score_uc = np.sum(m_uc, axis=0).astype(np.float32) + np.max(np.where(m_uc, ov_confs, 0.0), axis=0) * 0.99
-                            better = score_uc > best_score
-                            best_score[better] = score_uc[better]
-                            best_cls[better] = uc
-                            best_conf[better] = np.max(np.where(m_uc, ov_raw_confs, 0.0), axis=0)[better]
-                        final_block[overlap_mask] = best_cls
-                        final_conf_block[overlap_mask] = best_conf
-            else:
-                # Default: pixel-wise maximum edge-feathered confidence selection ('confidence')
-                cf_stack[np.isnan(cf_stack)] = -np.inf
-                idx = np.argmax(cf_stack, axis=0)
-                final_block = np.take_along_axis(c_stack, idx[None, :, :], axis=0)[0]
-                final_conf_block = np.take_along_axis(raw_cf_stack, idx[None, :, :], axis=0)[0]
-                no_valid = np.all(np.isneginf(cf_stack), axis=0)
-                final_block[no_valid] = 0
-                final_conf_block[no_valid] = 0.0
+        ds_out.FlushCache()
+        ds_conf_out.FlushCache()
 
-            band_out.WriteArray(final_block, x, y)
-            band_conf_out.WriteArray(final_conf_block, x, y)
-
-    ds_out.FlushCache()
-    ds_conf_out.FlushCache()
-
-    # --- apply morphological sieve filter to remove tiny seam slivers without erasing small parcels ---
-    print("Applying halo-tiled masked Sieve Filter to remove 1-3 px orbit seam slivers while preserving all parcels and cropland mask...")
-    apply_tiled_sieve_filter(band_out, cols, rows, threshold=4, connectedness=8, sieve_tile=8192, halo=16)
-    ds_out.FlushCache()
-    try:
-        print("Building multi-scale pyramid overviews [2, 4, 8, 16, 32, 64]...")
-        ds_out.BuildOverviews('NEAREST', [2, 4, 8, 16, 32, 64])
-        ds_conf_out.BuildOverviews('AVERAGE', [2, 4, 8, 16, 32, 64])
-    except Exception:
-        pass
-    ds_conf_out.FlushCache()
-    ds_conf_out = None
-    print(f"Merged classification saved: {out_tif}")
-    print(f"Merged confidence saved:     {out_conf_tif}")
+        # --- apply morphological sieve filter to remove tiny seam slivers without erasing small parcels ---
+        print("Applying halo-tiled masked Sieve Filter to remove 1-3 px orbit seam slivers while preserving all parcels and cropland mask...")
+        apply_tiled_sieve_filter(band_out, cols, rows, threshold=4, connectedness=8, sieve_tile=8192, halo=16)
+        ds_out.FlushCache()
+        try:
+            print("Building multi-scale pyramid overviews [2, 4, 8, 16, 32, 64]...")
+            ds_out.BuildOverviews('NEAREST', [2, 4, 8, 16, 32, 64])
+            ds_conf_out.BuildOverviews('AVERAGE', [2, 4, 8, 16, 32, 64])
+        except Exception:
+            pass
+        ds_conf_out.FlushCache()
+        ds_conf_out = None
+        print(f"Merged classification saved: {out_tif}")
+        print(f"Merged confidence saved:     {out_conf_tif}")
 
     # --- compute metrics & areas --------------------------------------------
     print("Calculating metrics and areas...")
     import pandas as pd
     ctrl_list = []
+    learn_list = []
     for tr, country, _, _ in tracks:
-        cand_ctrls = [
-            base_dir / tr / '2_classification' / '1_samples_and_features' / f"{tr.replace('/', '_')}_control{suffix}.shp",
-            base_dir / tr / '2_classification' / '1_samples_and_features' / f"control{suffix}.shp",
-            base_dir / tr / '2_classification' / '1_samples_and_features' / f"{tr.replace('/', '_')}_control_{seg_mode}.shp",
-            base_dir / tr / '2_classification' / '1_samples_and_features' / f"control_{seg_mode}.shp",
-            base_dir / tr / 'classification_results' / 'samples' / f"control{suffix}.shp",
-            base_dir / tr / 'classification_results' / 'samples' / f"control_{seg_mode}.shp",
-            base_dir / tr / 'classification_results' / 'samples' / 'control.shp',
-        ]
-        track_ctrl_shp = None
-        for c in cand_ctrls:
-            if c.exists():
-                track_ctrl_shp = c
-                break
-
+        track_ctrl_shp = _find_track_sample_shapefile(base_dir, tr, 'control', suffix, seg_mode)
         if track_ctrl_shp and track_ctrl_shp.exists():
             try:
                 gdf = gpd.read_file(str(track_ctrl_shp))
@@ -571,30 +694,44 @@ def run_merge_for_country(country: str, seg_mode: str = 'slic', suffix: str = ''
                     print(f"  Loaded {len(gdf)} control points from {tr} ({track_ctrl_shp.name})")
             except Exception as e:
                 print(f"  [WARNING] Failed to load control points from {tr}: {e}")
-                
+
+        track_learn_shp = _find_track_sample_shapefile(base_dir, tr, 'learn', suffix, seg_mode)
+        if track_learn_shp and track_learn_shp.exists():
+            try:
+                lgdf = gpd.read_file(str(track_learn_shp))
+                if not lgdf.empty:
+                    learn_list.append(lgdf)
+            except Exception as e:
+                print(f"  [WARNING] Failed to load learn points from {tr}: {e}")
+
+    leaked_count = 0
     if ctrl_list:
-        ctrl = pd.concat(ctrl_list, ignore_index=True)
-        # Drop duplicates based on geometry to avoid double-counting in overlap zones
-        before_len = len(ctrl)
-        ctrl = ctrl.drop_duplicates(subset=['geometry'])
-        print(f"Merged control points: {len(ctrl)} total (dropped {before_len - len(ctrl)} duplicates)")
+        ctrl_raw = pd.concat(ctrl_list, ignore_index=True)
+        ctrl, dup_dropped, leaked_count = filter_cross_orbit_validation_leakage(
+            ctrl_raw, learn_list, target_crs=proj, tolerance_m=1.0
+        )
+        unique_total = len(ctrl) + leaked_count
+        print(f"Merged control points: {unique_total:,} unique (dropped {dup_dropped:,} cross-orbit duplicates)")
+        if learn_list:
+            leaked_pct = (100.0 * leaked_count / unique_total) if unique_total > 0 else 0.0
+            print(
+                f"Cross-orbit leakage filter: excluded {leaked_count:,} ({leaked_pct:.1f}%) control points "
+                f"present in another orbit's training (learn) set -> {len(ctrl):,} strictly independent national validation points."
+            )
+        else:
+            print("  [WARNING] No per-orbit learn shapefiles found; skipping cross-orbit train/val leakage filter.")
     else:
         # Fallback to the country-wide main samples database (if exists) or error
         national_samples_shp = aux_dir / 'shapefiles_samples' / base_country / 'samples.shp'
         if national_samples_shp.exists():
             print(f"No track-specific control shapefiles found. Falling back to national main samples: {national_samples_shp}")
             ctrl = gpd.read_file(str(national_samples_shp))
+            ctrl = ctrl.to_crs(proj) if (ctrl.crs and proj) else ctrl
         else:
             raise FileNotFoundError(f"No control shapefiles found and national fallback not found at {national_samples_shp}")
     inv      = gdal.InvGeoTransform(gt_global)
 
-    ctrl_proj = ctrl.to_crs(proj) if (ctrl.crs and proj) else ctrl
-    if len(ctrl_proj) > 0 and ctrl_proj.geometry.iloc[0].geom_type == 'Point':
-        x_coords = ctrl_proj.geometry.x.values
-        y_coords = ctrl_proj.geometry.y.values
-    else:
-        x_coords = ctrl_proj.geometry.centroid.x.values
-        y_coords = ctrl_proj.geometry.centroid.y.values
+    x_coords, y_coords = _extract_xy_coords(ctrl)
 
     # Crop aggregation for NL to reduce semantic confusion and match model classes
     if base_country == 'NL':
@@ -609,7 +746,7 @@ def run_merge_for_country(country: str, seg_mode: str = 'slic', suffix: str = ''
                 break
         if not ref_shp:
             ref_shp = aux_dir / 'shapefiles_samples' / base_country / 'samples.shp'
-            
+
         crop_aggregation = get_crop_aggregation(base_country, ref_shp)
         ctrl['crop_id'] = ctrl['crop_id'].apply(lambda val: crop_aggregation.get(val, val))
 
@@ -663,21 +800,29 @@ def run_merge_for_country(country: str, seg_mode: str = 'slic', suffix: str = ''
     labels = sorted(list(all_control_classes.union(set(pred_vals))))
 
     cm     = confusion_matrix(true_vals, pred_vals, labels=labels)
-    prec, rec, f1, _ = precision_recall_fscore_support(
+    prec, rec, f1, support = precision_recall_fscore_support(
         true_vals, pred_vals,
         labels=labels,
         average=None,
         zero_division=0
     )
+    valid_cls_mask = support > 0
+    macro_f1 = float(np.mean(f1[valid_cls_mask])) if np.any(valid_cls_mask) else 0.0
+    weighted_f1 = float(np.sum(f1 * support) / np.sum(support)) if np.sum(support) > 0 else 0.0
     total = cm.sum()
     exp   = (cm.sum(axis=0) * cm.sum(axis=1)).sum() / (total**2)
     oa    = np.trace(cm) / total
     kappa = (oa - exp) / (1 - exp) if (1 - exp) else np.nan
+    print(
+        f"National Leak-Free Metrics: OA={oa * 100:.2f}% | Kappa={kappa:.4f} | "
+        f"Macro-F1={macro_f1 * 100:.2f}% | Weighted-F1={weighted_f1 * 100:.2f}% | N={int(total):,}"
+    )
 
+    area_labels = sorted(set(labels).union(set(areas_ha_map.keys())))
     areas = [{
         'Class':   c,
         'Area_ha': round(areas_ha_map.get(int(c), 0.0), 2)
-    } for c in labels]
+    } for c in area_labels]
 
     # --- Resolve English crop names mapping ---------------------------------
     crop_name_map = {}
@@ -766,14 +911,32 @@ def run_merge_for_country(country: str, seg_mode: str = 'slic', suffix: str = ''
     sh.cell(row=7, column=2).alignment = align_left
     sh.cell(row=7, column=2).border = thin_border
 
-    sh.cell(row=8, column=1, value="Total Validation Samples").font = regular_font
+    sh.cell(row=8, column=1, value="Macro F1-Score").font = regular_font
     sh.cell(row=8, column=1).border = thin_border
-    sh.cell(row=8, column=2, value=f"{int(total):,}".replace(',', ' ')).font = regular_font
+    sh.cell(row=8, column=2, value=f"{macro_f1 * 100:.1f}%").font = bold_font
     sh.cell(row=8, column=2).alignment = align_left
     sh.cell(row=8, column=2).border = thin_border
 
+    sh.cell(row=9, column=1, value="Weighted F1-Score").font = regular_font
+    sh.cell(row=9, column=1).border = thin_border
+    sh.cell(row=9, column=2, value=f"{weighted_f1 * 100:.1f}%").font = bold_font
+    sh.cell(row=9, column=2).alignment = align_left
+    sh.cell(row=9, column=2).border = thin_border
+
+    sh.cell(row=10, column=1, value="Total Validation Samples (Leak-Free)").font = regular_font
+    sh.cell(row=10, column=1).border = thin_border
+    sh.cell(row=10, column=2, value=f"{int(total):,}".replace(',', ' ')).font = regular_font
+    sh.cell(row=10, column=2).alignment = align_left
+    sh.cell(row=10, column=2).border = thin_border
+
+    sh.cell(row=11, column=1, value="Excluded Cross-Orbit Train Overlap").font = regular_font
+    sh.cell(row=11, column=1).border = thin_border
+    sh.cell(row=11, column=2, value=f"{int(leaked_count):,}".replace(',', ' ')).font = regular_font
+    sh.cell(row=11, column=2).alignment = align_left
+    sh.cell(row=11, column=2).border = thin_border
+
     # Per‐class recall/precision/F1
-    r1 = 10
+    r1 = 13
     sh.cell(row=r1, column=1, value="Per-Class Classification Accuracy").font = sub_font
     r1 += 1
     headers_pc = ["Class ID", "Crop Name", "Producer Acc (Recall)", "User Acc (Precision)", "F1-Score", "Validation Samples"]
@@ -928,13 +1091,15 @@ def main():
     parser.add_argument('--suffix', default='', help='Optional suffix of classification files')
     parser.add_argument('--seg_mode', default='slic', help='Segmentation mode (slic, sam, lpis)')
     parser.add_argument('--method', default='confidence', choices=['confidence', 'priority', 'majority'], help='Merging strategy')
+    parser.add_argument('--metrics_only', action='store_true', help='Recompute leak-free validation metrics and Excel report from existing national GeoTIFF without re-merging rasters')
     args = parser.parse_args()
 
     run_merge_for_country(
         country=args.track,
         seg_mode=args.seg_mode,
         suffix=args.suffix,
-        method=args.method
+        method=args.method,
+        metrics_only=args.metrics_only,
     )
 
 

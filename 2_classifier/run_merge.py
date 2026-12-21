@@ -21,6 +21,9 @@ Execution Examples:
 
   # 3. Merge Meta AI SAM classification maps for Portugal:
   python run_merge.py --country PT --seg_mode sam
+
+  # 4. Recompute leak-free national validation metrics & Excel report from existing mosaic:
+  python run_merge.py --country FR --seg_mode lpis --metrics_only
 ================================================================================
 """
 
@@ -88,6 +91,7 @@ Examples:
     )
     parser.add_argument('--seg_mode', default='slic', choices=['slic', 'sam', 'lpis'], help="Segmentation mode: 'slic', 'sam', 'lpis' (default: slic)")
     parser.add_argument('--method', default='confidence', choices=['confidence', 'priority', 'majority'], help="Blending method across overlapping tracks (default: confidence)")
+    parser.add_argument('--metrics_only', action='store_true', help="Recompute leak-free national validation metrics and Excel report from existing national GeoTIFF without re-merging rasters")
 
     args = parser.parse_args()
     if not args.country:
@@ -112,7 +116,8 @@ Examples:
         country=args.country.upper(),
         seg_mode=args.seg_mode,
         suffix=suffix,
-        method=args.method
+        method=args.method,
+        metrics_only=args.metrics_only
     )
 
 
