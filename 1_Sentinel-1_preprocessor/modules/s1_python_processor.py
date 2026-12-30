@@ -947,6 +947,86 @@ def compute_country_grid_3857(country_geom_4326: ogr.Geometry, pixel_size: float
     return compute_country_grid(country_geom_4326, pixel_size=pixel_size, target_epsg=3857)
 
 
+def _find_sibling_safe_dir(sdir: pathlib.Path) -> pathlib.Path | None:
+    """
+    Locate matching Sentinel-1 product directory in the sibling mount path
+    (`IW_GRDH_1S-COG` <-> `IW_GRDH_1S`) by matching the first 7 filename tokens
+    (CRC suffix differs between COG and standard SAFE).
+    """
+    parent_str = str(sdir.parent)
+    if "IW_GRDH_1S-COG" in parent_str:
+        sibling_parent = pathlib.Path(parent_str.replace("IW_GRDH_1S-COG", "IW_GRDH_1S", 1))
+    elif "IW_GRDH_1S" in parent_str:
+        sibling_parent = pathlib.Path(parent_str.replace("IW_GRDH_1S", "IW_GRDH_1S-COG", 1))
+    else:
+        return None
+
+    parts = sdir.name.split("_")
+    if len(parts) < 7:
+        return None
+    prefix = "_".join(parts[:7]) + "_"
+
+    try:
+        entries = os.listdir(sibling_parent)
+    except OSError:
+        return None
+
+    for name in sorted(entries):
+        if name.startswith(prefix) and name.endswith(".SAFE"):
+            cand = sibling_parent / name
+            try:
+                if cand.is_dir():
+                    return cand
+            except OSError:
+                continue
+    return None
+
+
+def _calibrate_slice_with_retry(
+    track_name: str,
+    sdir: pathlib.Path,
+    polarisations: tuple[str, ...],
+    target_epsg: int,
+    max_retries: int = 3,
+    retry_delays: tuple[float, ...] = (5.0, 15.0, 30.0),
+) -> dict[str, tuple] | None:
+    """
+    Calibrate all requested polarisations for a single Sentinel-1 SAFE slice with
+    backoff retries and alternating sibling SAFE/COG mount fallback on transient I/O errors.
+    """
+    for attempt in range(max_retries + 1):
+        if attempt == 0:
+            cand = sdir
+        else:
+            delay = retry_delays[min(attempt - 1, len(retry_delays) - 1)] if retry_delays else 0.0
+            if delay > 0.0:
+                time.sleep(delay)
+            if attempt % 2 == 1:
+                cand = _find_sibling_safe_dir(sdir) or sdir
+            else:
+                cand = sdir
+
+        try:
+            pol_map = {}
+            for pol in polarisations:
+                prod = S1SliceProduct(cand, pol, target_epsg=target_epsg)
+                s0 = prod.eval_calibrated_sigma0_full()
+                pol_map[pol.upper()] = (prod, s0)
+            return pol_map
+        except Exception as e:
+            if attempt < max_retries:
+                logging.warning(
+                    f"[{track_name}] Slice calibration attempt {attempt + 1}/{max_retries + 1} "
+                    f"failed for {cand.name}: {e}; retrying..."
+                )
+            else:
+                logging.error(
+                    f"[{track_name}] Failed to calibrate slice {sdir.name} "
+                    f"after {max_retries + 1} attempts: {e}"
+                )
+    return None
+
+
 def process_date_slices_python(
     track_name: str,
     date_str: str,
@@ -958,6 +1038,9 @@ def process_date_slices_python(
     overwrite: bool = False,
     target_epsg: int = 3857,
     apply_gamma0_norm: bool = False,
+    max_slice_retries: int = 3,
+    retry_delays: tuple[float, ...] = (5.0, 15.0, 30.0),
+    require_all_slices: bool = True,
 ) -> pathlib.Path | None:
     """
     Pure Python Stage 1 for a single acquisition date:
@@ -981,18 +1064,30 @@ def process_date_slices_python(
         f"{len(safe_dirs)} slice(s) for {date_str} (EPSG:{target_epsg})..."
     )
 
-    # Parse and calibrate all slices
+    # Parse and calibrate all slices (with retry + sibling COG/SAFE fallback on transient I/O errors)
     parsed_slices = []
+    failed_slices = []
     for sdir in safe_dirs:
-        try:
-            pol_map = {}
-            for pol in polarisations:
-                prod = S1SliceProduct(sdir, pol, target_epsg=target_epsg)
-                s0 = prod.eval_calibrated_sigma0_full()
-                pol_map[pol.upper()] = (prod, s0)
+        pol_map = _calibrate_slice_with_retry(
+            track_name=track_name,
+            sdir=sdir,
+            polarisations=polarisations,
+            target_epsg=target_epsg,
+            max_retries=max_slice_retries,
+            retry_delays=retry_delays,
+        )
+        if pol_map is not None:
             parsed_slices.append(pol_map)
-        except Exception as e:
-            logging.error(f"[{track_name}] Failed to calibrate slice {sdir.name}: {e}")
+        else:
+            failed_slices.append(sdir.name)
+
+    if require_all_slices and failed_slices:
+        logging.error(
+            f"[{track_name}] Aborting {date_str}: {len(failed_slices)}/{len(safe_dirs)} slice(s) "
+            f"failed after {max_slice_retries} retries ({', '.join(failed_slices)}). "
+            f"Refusing to write incomplete date raster so re-run will cleanly retry."
+        )
+        return None
 
     if not parsed_slices:
         logging.error(f"[{track_name}] No valid slices calibrated for {date_str}.")

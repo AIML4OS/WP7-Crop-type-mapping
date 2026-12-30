@@ -1,7 +1,9 @@
+import errno
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import pyproj
@@ -103,6 +105,95 @@ class TestS1GeoidAndBNR(unittest.TestCase):
         self.assertEqual(gt_3035[1], 10.0)
         self.assertLess(ext_3857[0], 1e6)
         self.assertGreater(ext_3035[0], 3e6)
+
+    def test_slice_calibration_retries_transient_eio_and_uses_sibling_safe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cog_dir = (
+                tmp_dir
+                / "IW_GRDH_1S-COG"
+                / "2025"
+                / "10"
+                / "15"
+                / "S1C_IW_GRDH_1SDV_20251015T161842_20251015T161907_004575_0090C9_0AC5_COG.SAFE"
+            )
+            sib_dir = (
+                tmp_dir
+                / "IW_GRDH_1S"
+                / "2025"
+                / "10"
+                / "15"
+                / "S1C_IW_GRDH_1SDV_20251015T161842_20251015T161907_004575_0090C9_A0EA.SAFE"
+            )
+            cog_dir.mkdir(parents=True)
+            sib_dir.mkdir(parents=True)
+
+            class _FakeProd:
+                def __init__(self, sdir, pol, target_epsg=3857):
+                    if Path(sdir) == cog_dir:
+                        raise OSError(errno.EIO, "Input/output error")
+                    self.sdir = Path(sdir)
+                    self.pol = pol
+
+                def eval_calibrated_sigma0_full(self):
+                    return np.ones((4, 4), dtype=np.float32)
+
+            with mock.patch.object(s1p, "S1SliceProduct", _FakeProd):
+                res = s1p._calibrate_slice_with_retry(
+                    track_name="PL/orbit_29",
+                    sdir=cog_dir,
+                    polarisations=("VH", "VV"),
+                    target_epsg=3857,
+                    max_retries=2,
+                    retry_delays=(0.0, 0.0),
+                )
+
+            self.assertIsNotNone(res)
+            self.assertIn("VH", res)
+            self.assertIn("VV", res)
+            self.assertEqual(res["VH"][0].sdir, sib_dir)
+
+    def test_process_date_slices_refuses_incomplete_assembly_on_failed_slice(self):
+        ring = ogr.Geometry(ogr.wkbLinearRing)
+        for lon, lat in [(20.0, 52.0), (21.0, 52.0), (21.0, 53.0), (20.0, 53.0), (20.0, 52.0)]:
+            ring.AddPoint(lon, lat)
+        poly = ogr.Geometry(ogr.wkbPolygon)
+        poly.AddGeometry(ring)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            slice1 = tmp_dir / "S1C_IW_GRDH_1SDV_20251015T161817_20251015T161842_004575_0090C9_1111_COG.SAFE"
+            slice2 = tmp_dir / "S1C_IW_GRDH_1SDV_20251015T161842_20251015T161907_004575_0090C9_0AC5_COG.SAFE"
+            slice1.mkdir(parents=True)
+            slice2.mkdir(parents=True)
+
+            class _FakeProdPartial:
+                def __init__(self, sdir, pol, target_epsg=3857):
+                    if Path(sdir) == slice2:
+                        raise OSError(errno.EIO, "Input/output error")
+                    self.sdir = Path(sdir)
+                    self.gg_x = np.array([2200000.0, 2250000.0], dtype=np.float64)
+                    self.gg_y = np.array([6800000.0, 6850000.0], dtype=np.float64)
+
+                def eval_calibrated_sigma0_full(self):
+                    return np.ones((4, 4), dtype=np.float32)
+
+            with mock.patch.object(s1p, "S1SliceProduct", _FakeProdPartial):
+                out = s1p.process_date_slices_python(
+                    track_name="PL/orbit_29",
+                    date_str="20251015",
+                    safe_dirs=[slice1, slice2],
+                    work_dir=tmp_dir,
+                    country_geom_4326=poly,
+                    max_slice_retries=1,
+                    retry_delays=(0.0,),
+                    require_all_slices=True,
+                )
+
+            self.assertIsNone(out)
+            asm = tmp_dir / "PL" / "orbit_29" / "slice_assembly"
+            self.assertFalse((asm / "20251015.tif").exists())
+            self.assertFalse((asm / "20251015.tif.tmp").exists())
 
 
 if __name__ == "__main__":
