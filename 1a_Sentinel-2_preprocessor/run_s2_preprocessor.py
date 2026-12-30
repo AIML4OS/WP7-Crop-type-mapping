@@ -54,9 +54,16 @@ from typing import Optional, List, Dict, Union
 # Ensure local and modules imports work cleanly
 script_dir = Path(__file__).resolve().parent
 modules_dir = script_dir / "modules"
-for p in [script_dir, modules_dir]:
+repo_root = script_dir.parent
+for p in [repo_root, script_dir, modules_dir]:
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
+from common.europe_config import (
+    COUNTRY_ORBITS,
+    DEFAULT_DOYS,
+    REGIONAL_DOYS,
+    get_regional_doys as get_regional_doys_for_country,
+)
 
 # Configure logging
 logging.basicConfig(
@@ -87,68 +94,7 @@ except Exception:
     pass
 os.environ.setdefault("AIML_WORKING_DIR", str(BASE_DIR))
 os.environ.setdefault("AIML_AUX_DIR", str(AUX_DIR))
-DEFAULT_DOYS = [80, 105, 119, 132, 146, 161, 175, 189, 203, 217, 231, 252, 273, 287]
-
-REGIONAL_DOYS = {
-    'CONTINENTAL_CENTRAL': [80, 105, 119, 132, 146, 161, 175, 189, 203, 217, 231, 252, 273, 287],
-    'TRANSITIONAL_FR': [55, 70, 85, 105, 119, 132, 146, 161, 175, 189, 203, 217, 231, 252, 273, 287],
-    'MEDITERRANEAN': [45, 65, 85, 105, 120, 135, 150, 165, 180, 200, 220, 240, 260, 280],
-    'NORTHERN': [105, 120, 135, 150, 165, 180, 195, 210, 225, 240, 255, 270, 285, 300]
-}
-
-
-def get_regional_doys_for_country(country_code: str) -> List[int]:
-    """Returns optimal phenological DOY sequence for specified country."""
-    c = country_code.upper()
-    if c == 'FR':
-        return REGIONAL_DOYS['TRANSITIONAL_FR']
-    elif c in {'PT', 'ES', 'IT', 'EL', 'GR', 'CY', 'MT', 'HR', 'AL', 'TR', 'ME', 'MK'}:
-        return REGIONAL_DOYS['MEDITERRANEAN']
-    elif c in {'SE', 'FI', 'EE', 'LT', 'LV', 'NO', 'IS'}:
-        return REGIONAL_DOYS['NORTHERN']
-    return REGIONAL_DOYS['CONTINENTAL_CENTRAL']
-
-
-COUNTRY_ORBITS = {
-    'AL': [80, 153],  # DESCENDING (100.0%) - 2 orbits
-    'AT': [22, 95, 124, 168],  # DESCENDING (100.0%) - 4 orbits
-    'BE': [37, 110],  # DESCENDING (100.0%) - 2 orbits
-    'BG': [7, 36, 80, 109],  # DESCENDING (100.0%) - 4 orbits
-    'CH': [15, 88],  # ASCENDING (100.0%) - 2 orbits
-    'CY': [94, 167],  # DESCENDING (100.0%) - 2 orbits
-    'CZ': [22, 95, 124],  # DESCENDING (100.0%) - 3 orbits
-    'DE': [66, 95, 139, 168],  # DESCENDING (100.0%) - 4 orbits
-    'DK': [139, 168],  # DESCENDING (100.0%) - 2 orbits
-    'EE': [51, 80],  # DESCENDING (100.0%) - 2 orbits
-    'EL': [7, 36, 80, 109],  # DESCENDING (99.91%) - 4 orbits
-    'ES': [1, 30, 59, 74, 103, 132, 147],  # ASCENDING (100.0%) - 7 orbits (Mainland + Balearics)
-    'FI': [7, 95, 124, 153],  # DESCENDING (100.0%) - 4 orbits
-    'FR': [30, 59, 88, 103, 132, 161],  # ASCENDING (100.0%) - 6 orbits
-    'GR': [7, 36, 80, 109],  # DESCENDING (99.91%) - 4 orbits
-    'HR': [22, 51, 124],  # DESCENDING (100.0%) - 3 orbits
-    'HU': [51, 124, 153],  # DESCENDING (100.0%) - 3 orbits
-    'IE': [1, 74],  # ASCENDING (100.0%) - 2 orbits
-    'IS': [9, 16, 111, 118, 155],  # DESCENDING+ASCENDING (100.0%) - 5 orbits
-    'IT': [15, 44, 88, 117, 146],  # ASCENDING (100.0%) - 5 orbits
-    'LI': [66],  # DESCENDING (100.0%) - 1 orbits
-    'LT': [58, 131],  # ASCENDING (99.95%) - 2 orbits
-    'LU': [37],  # DESCENDING (100.0%) - 1 orbits
-    'LV': [7, 51, 80],  # DESCENDING (100.0%) - 3 orbits
-    'ME': [153],  # DESCENDING (100.0%) - 1 orbits
-    'MK': [80],  # DESCENDING (100.0%) - 1 orbits
-    'MT': [124],  # DESCENDING (100.0%) - 1 orbits
-    'NL': [37, 110],  # DESCENDING (100.0%) - 2 orbits
-    'NO': [8, 37, 66, 124, 153, 168],  # DESCENDING (100.0%) - 6 orbits (Mainland Norway)
-    'PL': [29, 73, 102, 131, 175],  # ASCENDING (100.0%) - 5 orbits
-    'PT': [52, 125],  # DESCENDING (100.0%) - 2 orbits
-    'RO': [29, 58, 102, 131],  # ASCENDING (100.0%) - 4 orbits
-    'RS': [102, 175],  # ASCENDING (100.0%) - 2 orbits
-    'SE': [22, 66, 168],  # DESCENDING (100.0%) - 3 orbits
-    'SI': [22, 124],  # DESCENDING (100.0%) - 2 orbits
-    'SK': [51, 124, 153],  # DESCENDING (100.0%) - 3 orbits
-    'TR': [21, 36, 50, 65, 94, 123, 138, 152, 167],  # DESCENDING (99.96%) - 9 orbits
-    'UK': [23, 52, 81, 154],  # DESCENDING (100.0%) - 4 orbits
-}
+# DEFAULT_DOYS, REGIONAL_DOYS, get_regional_doys_for_country, COUNTRY_ORBITS imported from common/europe_config.py
 
 
 def safe_exists(p) -> bool:
@@ -223,10 +169,6 @@ def detect_s2_source(
         try:
             if not y_dir.is_dir():
                 return False
-            # On CREODIAS local storage (/eodata or Y: drive), Sentinel-2 L2A is not available on disk for year >= 2025
-            base_str = str(base_dir).lower()
-            if year >= 2025 and (base_str.startswith("/eodata") or base_str.startswith("y:") or "sentinel-2" in base_str):
-                return False
             entries = os.listdir(str(y_dir))
             if not entries:
                 return False
@@ -300,7 +242,8 @@ class Sentinel2Pipeline:
         threads: int = 8,
         overwrite: bool = False,
         enable_whittaker: Optional[bool] = None,
-        whittaker_lambda: Optional[float] = None
+        whittaker_lambda: Optional[float] = None,
+        target_epsg: int = 3857,
     ):
         self.country = country.upper()
         self.orbit = orbit
@@ -309,11 +252,12 @@ class Sentinel2Pipeline:
         self.start_date = datetime.datetime.strptime(start_date, "%Y-%m-%d").date() if start_date else None
         self.end_date = datetime.datetime.strptime(end_date, "%Y-%m-%d").date() if end_date else None
         self.cloud_cover = cloud_cover
-        if doys is None or doys == DEFAULT_DOYS:
+        self.target_epsg = int(target_epsg)
+        if doys is None:
             self.doys = get_regional_doys_for_country(self.country)
             logging.info(f"Auto-selected regional DOY phenological profile for {self.country}: {self.doys}")
         else:
-            self.doys = doys
+            self.doys = list(doys)
         self.threads = threads
         self.overwrite = overwrite
         if enable_whittaker is None:
@@ -423,6 +367,7 @@ class Sentinel2Pipeline:
         logging.info(f"============================================================")
 
         ts_mod = importlib.import_module("s2_time_series")
+        target_year = self.end_date.year if self.end_date else None
         if self.orbit:
             ts_mod.run_time_series_for_track(
                 track=f"{self.country}/orbit_{self.orbit}",
@@ -430,7 +375,10 @@ class Sentinel2Pipeline:
                 max_workers=self.threads,
                 overwrite=self.overwrite,
                 enable_whittaker=self.enable_whittaker,
-                whittaker_lambda=self.whittaker_lambda
+                whittaker_lambda=self.whittaker_lambda,
+                start_date=self.start_date,
+                end_date=self.end_date,
+                target_year=target_year,
             )
         else:
             ts_mod.run_time_series(
@@ -439,7 +387,10 @@ class Sentinel2Pipeline:
                 max_workers=self.threads,
                 overwrite=self.overwrite,
                 enable_whittaker=self.enable_whittaker,
-                whittaker_lambda=self.whittaker_lambda
+                whittaker_lambda=self.whittaker_lambda,
+                start_date=self.start_date,
+                end_date=self.end_date,
+                target_year=target_year,
             )
 
     def stage_3_mosaic_stack(self):
@@ -450,25 +401,28 @@ class Sentinel2Pipeline:
         logging.info(f"============================================================")
 
         mosaic_mod = importlib.import_module("s2_mosaic_stack")
+        target_year = self.end_date.year if self.end_date else None
         if self.orbit:
             track_name = f"{self.country}/orbit_{self.orbit}"
             mosaic_mod.mosaic_stack_clip_single_track(
                 track=track_name,
                 country_code=self.country,
-                target_epsg=3857,
+                target_epsg=self.target_epsg,
                 doys=self.doys,
                 max_workers=self.threads,
                 overwrite=self.overwrite,
-                build_overviews=True
+                build_overviews=True,
+                target_year=target_year,
             )
         else:
             mosaic_mod.mosaic_stack_clip_s2(
                 country=self.country,
-                target_epsg=3857,
+                target_epsg=self.target_epsg,
                 doys=self.doys,
                 max_workers=self.threads,
                 overwrite=self.overwrite,
-                build_overviews=True
+                build_overviews=True,
+                target_year=target_year,
             )
 
     def run_all(self):
@@ -479,14 +433,29 @@ class Sentinel2Pipeline:
             orbits = discover_country_orbits(self.country)
             if orbits:
                 logging.info(f"\n>>> Processing country {self.country} per-orbit across {len(orbits)} orbit(s): {orbits} <<<")
+                from osgeo import gdal
+                expected_bands = len(self.doys) * 9
                 for orb in orbits:
                     track_name = f"{self.country}/orbit_{orb}"
                     track_dir = BASE_DIR / track_name
                     if not self.overwrite:
                         s2_stacks = list((track_dir / "1_input_stacks").glob("*_S2_timeseries.tif"))
-                        if s2_stacks and any(s.stat().st_size > 1024 * 1024 * 1024 for s in s2_stacks):
-                            complete_stack = next(s for s in s2_stacks if s.stat().st_size > 1024 * 1024 * 1024)
-                            logging.info(f"\n[SKIP] Sentinel-2 stack already exists for {track_name}: {complete_stack.name} ({complete_stack.stat().st_size / (1024**3):.1f} GB). Skipping orbit {orb}.")
+                        complete_stack = None
+                        for cand_s in s2_stacks:
+                            if cand_s.name.endswith(".tmp.tif") or cand_s.stat().st_size <= 1024:
+                                continue
+                            ds_c = gdal.Open(str(cand_s), gdal.GA_ReadOnly)
+                            if ds_c is not None:
+                                r_cnt = ds_c.RasterCount
+                                ds_c = None
+                                if r_cnt == expected_bands:
+                                    complete_stack = cand_s
+                                    break
+                        if complete_stack is not None:
+                            logging.info(
+                                f"\n[SKIP] Sentinel-2 stack already exists for {track_name}: {complete_stack.name} "
+                                f"({expected_bands} bands, {complete_stack.stat().st_size / (1024**3):.2f} GB). Skipping orbit {orb}."
+                            )
                             continue
 
                     sub_pipe = Sentinel2Pipeline(
@@ -500,7 +469,8 @@ class Sentinel2Pipeline:
                         threads=self.threads,
                         overwrite=self.overwrite,
                         enable_whittaker=self.enable_whittaker,
-                        whittaker_lambda=self.whittaker_lambda
+                        whittaker_lambda=self.whittaker_lambda,
+                        target_epsg=self.target_epsg,
                     )
                     sub_pipe.stage_1_download_extract()
                     sub_pipe.stage_2_time_series()
@@ -684,6 +654,7 @@ Examples:
     parser.add_argument('--no_whittaker', dest='whittaker', action='store_false', help="Disable Whittaker smoothing")
     parser.set_defaults(whittaker=DEFAULT_ENABLE_WHITTAKER)
     parser.add_argument('--whittaker_lambda', type=float, default=DEFAULT_WHITTAKER_LAMBDA, help=f"Smoothing penalty lambda for Whittaker (default: {DEFAULT_WHITTAKER_LAMBDA})")
+    parser.add_argument('--target_epsg', type=int, default=3857, choices=[3857, 3035], help="Output CRS EPSG code: 3857 (default Web Mercator) or 3035 (ETRS89-LAEA Europe)")
 
     args = parser.parse_args()
 
@@ -721,7 +692,8 @@ Examples:
         threads=args.threads,
         overwrite=args.overwrite,
         enable_whittaker=args.whittaker,
-        whittaker_lambda=args.whittaker_lambda
+        whittaker_lambda=args.whittaker_lambda,
+        target_epsg=args.target_epsg,
     )
 
     if args.stage is None:

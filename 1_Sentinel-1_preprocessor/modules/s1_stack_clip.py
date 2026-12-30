@@ -124,7 +124,7 @@ def reproject_shapefile(src_shp, dst_shp, target_epsg=3857, force_src_epsg=None,
     return True
 
 
-def stack_and_clip(track: str):
+def stack_and_clip(track: str, overwrite: bool = False, target_epsg: int = 3857):
     track_dir = BASE_DIR / track
     candidate_finals = [
         track_dir / '_temp_processing' / 's1_sar' / '3_coregistered',
@@ -213,6 +213,9 @@ def stack_and_clip(track: str):
             out_file = out_dir / f"{sanitized_track}_{dr}_VH_VV.tif"
         else:
             out_file = out_dir / f"{region}_{sanitized_track}_{dr}_VH_VV.tif"
+        if out_file.exists() and out_file.stat().st_size > 1024 * 1024 and not overwrite:
+            print(f"    Skipping {track} ({region}): final BigTIFF already exists ({out_file.name}).")
+            continue
         shp_path = SHAPEFILES_DIR / region / f"NUTS2_{region}.shp"
         if not shp_path.exists():
             geojson_path = SHAPEFILES_DIR / "NUTS_RG_01M_2021_3857.geojson"
@@ -243,12 +246,12 @@ def stack_and_clip(track: str):
 
         # --- REPROJECT SHAPEFILE ---
         temp_shp = out_dir / f"temp_cutline_{region}.shp"
-        print(f"    Reprojecting shapefile to EPSG:3857...")
+        print(f"    Reprojecting shapefile to EPSG:{int(target_epsg)}...")
 
         # FIX: Force source EPSG for Ireland if the .prj is wrong
         force_epsg = 29902 if region == 'IE' else None
 
-        if not reproject_shapefile(shp_path, temp_shp, 3857, force_src_epsg=force_epsg, country_code=region):
+        if not reproject_shapefile(shp_path, temp_shp, int(target_epsg), force_src_epsg=force_epsg, country_code=region):
             print("    Error reprojecting shapefile. Skipping.")
             continue
 
@@ -259,9 +262,12 @@ def stack_and_clip(track: str):
             creationOptions=creation_options,
             cutlineDSName=str(temp_shp),
             cropToCutline=True,
+            xRes=10.0,
+            yRes=10.0,
+            targetAlignedPixels=True,
             srcNodata=0.0,
             dstNodata=0.0,
-            dstSRS='EPSG:3857',
+            dstSRS=f'EPSG:{int(target_epsg)}',
             multithread=True,
             callback=make_progress(f"Clipping {region}")
         )
@@ -272,7 +278,7 @@ def stack_and_clip(track: str):
             print("\n    Building internal overviews (pyramids) for instant QGIS loading...")
             gdal.SetConfigOption('COMPRESS_OVERVIEW', 'DEFLATE')
             gdal.SetConfigOption('GDAL_NUM_THREADS', 'ALL_CPUS')
-            ds_out.BuildOverviews('NEAREST', [2, 4, 8, 16, 32, 64], callback=make_progress("Building pyramids"))
+            ds_out.BuildOverviews('AVERAGE', [2, 4, 8, 16, 32, 64], callback=make_progress("Building pyramids"))
             print()
             ds_out.FlushCache()
             ds_out = None
@@ -306,6 +312,9 @@ def process_track(
     engine: str = "python",
     filter_window: int = 7,
     cleanup: bool = False,
+    target_epsg: int = 3857,
+    storage_dtype: str = "float32",
+    apply_gamma0_norm: bool = False,
 ):
     """Programmatic API for single track stacking & clipping."""
     track_clean = track.replace("\\", "/")
@@ -320,8 +329,11 @@ def process_track(
             engine=engine,
             filter_window=filter_window,
             cleanup=cleanup,
+            target_epsg=target_epsg,
+            storage_dtype=storage_dtype,
+            apply_gamma0_norm=apply_gamma0_norm,
         )
-    return stack_and_clip(track)
+    return stack_and_clip(track, overwrite=overwrite, target_epsg=target_epsg)
 
 
 def process_orbit_stack_and_clip(
@@ -331,6 +343,9 @@ def process_orbit_stack_and_clip(
     engine: str = "python",
     filter_window: int = 7,
     cleanup: bool = False,
+    target_epsg: int = 3857,
+    storage_dtype: str = "float32",
+    apply_gamma0_norm: bool = False,
 ):
     """Programmatic API for Stage 3 despeckling, NUTS2 clipping, and BigTIFF stacking."""
     c = country.upper()
@@ -341,7 +356,10 @@ def process_orbit_stack_and_clip(
     s1_final_dir = track_dir / "S1_final_preprocessing"
 
     has_python_inputs = manifest_path.exists() or (slice_dir.exists() and len(list(slice_dir.glob("*.tif"))) > 0)
-    has_snap_inputs = s1_final_dir.exists() and len(list(s1_final_dir.glob("*.dim"))) > 0
+    has_snap_inputs = s1_final_dir.exists() and (
+        len(list(s1_final_dir.glob("*.dim"))) > 0
+        or len(list(s1_final_dir.glob("*_VH.data"))) > 0
+    )
 
     use_python = (
         str(engine).lower() == "python"
@@ -359,9 +377,12 @@ def process_orbit_stack_and_clip(
             overwrite=overwrite,
             filter_window=filter_window,
             cleanup=cleanup,
+            target_epsg=target_epsg,
+            storage_dtype=storage_dtype,
+            apply_gamma0_norm=apply_gamma0_norm,
         )
     else:
-        return stack_and_clip(track)
+        return stack_and_clip(track, overwrite=overwrite, target_epsg=target_epsg)
 
 
 def main():

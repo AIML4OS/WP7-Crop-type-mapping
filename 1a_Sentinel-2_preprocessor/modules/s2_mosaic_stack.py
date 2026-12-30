@@ -24,74 +24,25 @@ from typing import List, Dict, Optional, Tuple
 
 from osgeo import gdal, ogr, osr
 
+gdal.UseExceptions()
+
 # ================= CONFIGURATION =================
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+from common.europe_config import (
+    COUNTRY_ORBITS,
+    DEFAULT_DOYS,
+    REGIONAL_DOYS,
+    get_regional_doys,
+)
+
 BASE_DIR = Path(os.environ.get("AIML_WORKING_DIR", str(_PROJECT_ROOT / "workingDirs")))
 AUX_DIR = Path(os.environ.get("AIML_AUX_DIR", str(_PROJECT_ROOT / "auxiliary_files")))
 SHAPEFILES_DIR = AUX_DIR / "shapefiles_nuts"
-DEFAULT_DOYS = [80, 105, 119, 132, 146, 161, 175, 189, 203, 217, 231, 252, 273, 287]
 S2_SPECTRAL_BANDS = ['B02', 'B03', 'B04', 'B05', 'B06', 'B07', 'B8A', 'B11', 'B12']
 
-REGIONAL_DOYS = {
-    'CONTINENTAL_CENTRAL': [80, 105, 119, 132, 146, 161, 175, 189, 203, 217, 231, 252, 273, 287],
-    'TRANSITIONAL_FR': [55, 70, 85, 105, 119, 132, 146, 161, 175, 189, 203, 217, 231, 252, 273, 287],
-    'MEDITERRANEAN': [45, 65, 85, 105, 120, 135, 150, 165, 180, 200, 220, 240, 260, 280],
-    'NORTHERN': [105, 120, 135, 150, 165, 180, 195, 210, 225, 240, 255, 270, 285, 300]
-}
-
-
-def get_regional_doys(country_code: str) -> List[int]:
-    """Returns the optimal phenological DOY sequence for the specified country."""
-    c = country_code.upper()
-    if c == 'FR':
-        return REGIONAL_DOYS['TRANSITIONAL_FR']
-    elif c in {'PT', 'ES', 'IT', 'EL', 'GR', 'CY', 'MT', 'HR', 'AL', 'TR', 'ME', 'MK'}:
-        return REGIONAL_DOYS['MEDITERRANEAN']
-    elif c in {'SE', 'FI', 'EE', 'LT', 'LV', 'NO', 'IS'}:
-        return REGIONAL_DOYS['NORTHERN']
-    return REGIONAL_DOYS['CONTINENTAL_CENTRAL']
-
-
-COUNTRY_ORBITS = {
-    'AL': [80, 153],  # DESCENDING (100.0%) - 2 orbits
-    'AT': [22, 95, 124, 168],  # DESCENDING (100.0%) - 4 orbits
-    'BE': [37, 110],  # DESCENDING (100.0%) - 2 orbits
-    'BG': [7, 36, 80, 109],  # DESCENDING (100.0%) - 4 orbits
-    'CH': [15, 88],  # ASCENDING (100.0%) - 2 orbits
-    'CY': [94, 167],  # DESCENDING (100.0%) - 2 orbits
-    'CZ': [22, 95, 124],  # DESCENDING (100.0%) - 3 orbits
-    'DE': [66, 95, 139, 168],  # DESCENDING (100.0%) - 4 orbits
-    'DK': [139, 168],  # DESCENDING (100.0%) - 2 orbits
-    'EE': [51, 80],  # DESCENDING (100.0%) - 2 orbits
-    'EL': [7, 36, 80, 109],  # DESCENDING (99.91%) - 4 orbits
-    'ES': [1, 30, 59, 74, 103, 132, 147],  # ASCENDING (100.0%) - 7 orbits (Mainland + Balearics)
-    'FI': [7, 95, 124, 153],  # DESCENDING (100.0%) - 4 orbits
-    'FR': [30, 59, 88, 103, 132, 161],  # ASCENDING (100.0%) - 6 orbits
-    'GR': [7, 36, 80, 109],  # DESCENDING (99.91%) - 4 orbits
-    'HR': [22, 51, 124],  # DESCENDING (100.0%) - 3 orbits
-    'HU': [51, 124, 153],  # DESCENDING (100.0%) - 3 orbits
-    'IE': [1, 74],  # ASCENDING (100.0%) - 2 orbits
-    'IS': [9, 16, 111, 118, 155],  # DESCENDING+ASCENDING (100.0%) - 5 orbits
-    'IT': [15, 44, 88, 117, 146],  # ASCENDING (100.0%) - 5 orbits
-    'LI': [66],  # DESCENDING (100.0%) - 1 orbits
-    'LT': [58, 131],  # ASCENDING (99.95%) - 2 orbits
-    'LU': [37],  # DESCENDING (100.0%) - 1 orbits
-    'LV': [7, 51, 80],  # DESCENDING (100.0%) - 3 orbits
-    'ME': [153],  # DESCENDING (100.0%) - 1 orbits
-    'MK': [80],  # DESCENDING (100.0%) - 1 orbits
-    'MT': [124],  # DESCENDING (100.0%) - 1 orbits
-    'NL': [37, 110],  # DESCENDING (100.0%) - 2 orbits
-    'NO': [8, 37, 66, 124, 153, 168],  # DESCENDING (100.0%) - 6 orbits (Mainland Norway)
-    'PL': [29, 73, 102, 131, 175],  # ASCENDING (100.0%) - 5 orbits
-    'PT': [52, 125],  # DESCENDING (100.0%) - 2 orbits
-    'RO': [29, 58, 102, 131],  # ASCENDING (100.0%) - 4 orbits
-    'RS': [102, 175],  # ASCENDING (100.0%) - 2 orbits
-    'SE': [22, 66, 168],  # DESCENDING (100.0%) - 3 orbits
-    'SI': [22, 124],  # DESCENDING (100.0%) - 2 orbits
-    'SK': [51, 124, 153],  # DESCENDING (100.0%) - 3 orbits
-    'TR': [21, 36, 50, 65, 94, 123, 138, 152, 167],  # DESCENDING (99.96%) - 9 orbits
-    'UK': [23, 52, 81, 154],  # DESCENDING (100.0%) - 4 orbits
-}
+# Regional DOYs and COUNTRY_ORBITS sourced from common/europe_config.py
 
 logging.basicConfig(
     level=logging.INFO,
@@ -160,13 +111,13 @@ def get_s1_raster_reference(track_dir: Path) -> Optional[Dict]:
         candidate_dirs.extend(list(track_dir.glob("orbit_*")))
     for proc_dir in candidate_dirs:
         if proc_dir and proc_dir.exists():
-            s1_tifs = (
+            raw_tifs = (
                 list(proc_dir.glob("*_VH_VV*.tif")) +
-                list(proc_dir.glob("*_VH_VV*.tif.tmp")) +
                 list(proc_dir.glob("*Sigma0*.tif")) +
                 list(proc_dir.glob("S1_*_stack*.tif")) +
                 list(proc_dir.glob("_nuts_mask.tif"))
             )
+            s1_tifs = [p for p in raw_tifs if not p.name.endswith(".tmp") and not p.name.endswith(".tmp.tif")]
             if s1_tifs:
                 ds = gdal.Open(str(s1_tifs[0]))
                 if ds:
@@ -376,16 +327,36 @@ def mosaic_single_band_doy(
         warp_options_kwargs['cropToCutline'] = (output_bounds is None)
 
     gdal.SetConfigOption('GDAL_WARP_IGNORE_BAD_CUTLINE_GEOMETRY', 'YES')
-    gdal.PushErrorHandler('CPLQuietErrorHandler')
     try:
         warp_opts = gdal.WarpOptions(**warp_options_kwargs)
-        gdal.Warp(str(output_tif), existing_files, options=warp_opts)
+        ds_warp = gdal.Warp(str(output_tif), existing_files, options=warp_opts)
+        if ds_warp is None:
+            logging.error(f"GDAL Warp returned None for {output_tif.name}")
+            return False
+        ds_warp.FlushCache()
+        ds_warp = None
+        if not output_tif.exists() or output_tif.stat().st_size <= 1024:
+            logging.error(f"Mosaicked output {output_tif.name} missing or empty after warp.")
+            return False
         return True
     except Exception as e:
         logging.error(f"Error mosaicking {output_tif.name}: {e}")
         return False
-    finally:
-        gdal.PopErrorHandler()
+
+
+def _is_valid_s2_stack(tif_path: Path, expected_bands: int) -> bool:
+    """Checks via GDAL whether an S2 stack has the exact expected band count (>0 bytes)."""
+    if not tif_path.exists() or tif_path.stat().st_size <= 1024 or tif_path.name.endswith(".tmp.tif"):
+        return False
+    try:
+        ds = gdal.Open(str(tif_path), gdal.GA_ReadOnly)
+        if ds is None:
+            return False
+        cnt = ds.RasterCount
+        ds = None
+        return cnt == expected_bands
+    except Exception:
+        return False
 
 
 def mosaic_stack_clip_single_track(
@@ -395,10 +366,11 @@ def mosaic_stack_clip_single_track(
     doys: Optional[List[int]] = None,
     max_workers: int = 8,
     overwrite: bool = False,
-    build_overviews: bool = True
+    build_overviews: bool = True,
+    target_year: Optional[int] = None,
 ):
     import json as _json
-    if doys is None or doys == DEFAULT_DOYS:
+    if doys is None:
         doys = get_regional_doys(country_code)
         logging.info(f"Auto-selected regional DOY phenological profile for {country_code}: {doys}")
 
@@ -442,11 +414,16 @@ def mosaic_stack_clip_single_track(
     out_final_dir.mkdir(parents=True, exist_ok=True)
     out_proc_dir.mkdir(parents=True, exist_ok=True)
 
+    expected_bands = len(doys) * len(S2_SPECTRAL_BANDS)
     if not overwrite:
         existing_stacks = list(out_proc_dir.glob(f"{sanitized_track}*_S2_timeseries.tif"))
-        if existing_stacks and any(s.stat().st_size > 1024 * 1024 * 1024 for s in existing_stacks):
-            complete_stack = next(s for s in existing_stacks if s.stat().st_size > 1024 * 1024 * 1024)
-            logging.info(f"Sentinel-2 multi-temporal stack already exists for {track}: {complete_stack.name} ({complete_stack.stat().st_size / (1024**3):.1f} GB). Skipping Stage 3 (use --overwrite to force rebuild).")
+        valid_existing = [s for s in existing_stacks if _is_valid_s2_stack(s, expected_bands)]
+        if valid_existing:
+            complete_stack = valid_existing[0]
+            logging.info(
+                f"Sentinel-2 multi-temporal stack already exists for {track}: {complete_stack.name} "
+                f"({expected_bands} bands, {complete_stack.stat().st_size / (1024**3):.2f} GB). Skipping Stage 3 (use --overwrite to force rebuild)."
+            )
             return
 
     shp_cutline, clip_geom = prepare_orbit_cutline_shapefile(country_code, norm_track, out_final_dir, target_epsg=target_epsg)
@@ -502,38 +479,36 @@ def mosaic_stack_clip_single_track(
 
     selected_tiles = sorted(syn_d.parent.name.upper() for syn_d in synthetic_dirs)
 
-    # Invalidate stale intermediate DOY mosaics if tile set or orbit clipping changed
+    # Invalidate stale intermediate DOY mosaics if tile set, CRS, or orbit clipping changed
     sig_file = out_final_dir / "_mosaic_signature.json"
     current_sig = {
         "track": norm_track,
         "tiles": selected_tiles,
+        "target_epsg": int(target_epsg),
         "width": target_width,
         "height": target_height,
         "orbit_clipped": True
     }
     force_rewarp = overwrite
-    if not force_rewarp:
-        if sig_file.exists():
-            try:
-                old_sig = _json.loads(sig_file.read_text(encoding="utf-8"))
-                if old_sig != current_sig:
-                    logging.info(f"Track {track}: tile set or clipping geometry changed ({old_sig.get('tiles')} -> {selected_tiles}); rebuilding DOY mosaics.")
-                    force_rewarp = True
-            except Exception:
-                pass
+    if not force_rewarp and sig_file.exists():
         try:
-            sig_file.write_text(_json.dumps(current_sig, indent=2), encoding="utf-8")
+            old_sig = _json.loads(sig_file.read_text(encoding="utf-8"))
+            if old_sig != current_sig:
+                logging.info(f"Track {track}: tile set or clipping geometry changed ({old_sig.get('tiles')} -> {selected_tiles}); rebuilding DOY mosaics.")
+                force_rewarp = True
         except Exception:
-            pass
+            force_rewarp = True
 
-    year = None
-    for syn_d in synthetic_dirs:
-        day_folders = list(syn_d.glob("day*_*"))
-        if day_folders:
-            match = re.search(r'day\d+_(\d{4})', day_folders[0].name)
-            if match:
-                year = int(match.group(1))
-                break
+    year = int(target_year) if target_year is not None else None
+    if year is None:
+        found_years = []
+        for syn_d in synthetic_dirs:
+            for df in syn_d.glob("day*_*"):
+                match = re.search(r'day\d+_(\d{4})', df.name)
+                if match:
+                    found_years.append(int(match.group(1)))
+        if found_years:
+            year = max(found_years)
 
     if year is None:
         logging.warning(f"No generated synthetic DOY folders (day*_<year>) found in {s2_base}. Please run Stage 2 (time-series interpolation) first.")
@@ -579,7 +554,18 @@ def mosaic_stack_clip_single_track(
         return res
 
     with ThreadPoolExecutor(max_workers=warp_workers) as executor:
-        list(executor.map(_worker_mosaic, mosaic_tasks))
+        warp_results = list(executor.map(_worker_mosaic, mosaic_tasks))
+
+    missing_or_failed = []
+    for (out_band_tif, band, doy, y_val), ok in zip(mosaic_bands_list, warp_results):
+        if not ok or not out_band_tif.exists() or out_band_tif.stat().st_size <= 1024:
+            missing_or_failed.append(f"day{doy}_{y_val}/{band}")
+
+    if missing_or_failed:
+        raise RuntimeError(
+            f"Aborting Sentinel-2 stack assembly for {track}: {len(missing_or_failed)} mosaic band(s) "
+            f"failed to warp ({missing_or_failed[:5]}). Refusing to emit a band-shifted stack."
+        )
 
     try:
         sig_file.write_text(_json.dumps(current_sig, indent=2), encoding="utf-8")
@@ -591,16 +577,15 @@ def mosaic_stack_clip_single_track(
     min_cal_date = None
     max_cal_date = None
     for out_band_tif, band, doy, year in mosaic_bands_list:
-        if out_band_tif.exists() and out_band_tif.stat().st_size > 1024:
-            valid_layers.append(str(out_band_tif))
-            cal_date = datetime.date(year, 1, 1) + datetime.timedelta(days=int(doy) - 1)
-            if min_cal_date is None or cal_date < min_cal_date:
-                min_cal_date = cal_date
-            if max_cal_date is None or cal_date > max_cal_date:
-                max_cal_date = cal_date
-            date_str = cal_date.strftime("%d%b%Y")
-            desc = f"S2_{band}_{date_str}_doy{doy}"
-            band_descriptions.append(desc)
+        valid_layers.append(str(out_band_tif))
+        cal_date = datetime.date(year, 1, 1) + datetime.timedelta(days=int(doy) - 1)
+        if min_cal_date is None or cal_date < min_cal_date:
+            min_cal_date = cal_date
+        if max_cal_date is None or cal_date > max_cal_date:
+            max_cal_date = cal_date
+        date_str = cal_date.strftime("%d%b%Y")
+        desc = f"S2_{band}_{date_str}_doy{doy}"
+        band_descriptions.append(desc)
 
     if not valid_layers:
         logging.warning(f"No valid mosaic layers generated for track {track}.")
@@ -619,7 +604,10 @@ def mosaic_stack_clip_single_track(
     gdal.BuildVRT(str(out_vrt), valid_layers, options=vrt_opts)
 
     trans_opts = gdal.TranslateOptions(
-        creationOptions=['COMPRESS=ZSTD', 'PREDICTOR=2', 'ZSTD_LEVEL=3', 'TILED=YES', 'BIGTIFF=YES', 'NUM_THREADS=ALL_CPUS'],
+        creationOptions=[
+            'COMPRESS=ZSTD', 'PREDICTOR=2', 'ZSTD_LEVEL=3',
+            'TILED=YES', 'INTERLEAVE=BAND', 'BIGTIFF=YES', 'NUM_THREADS=ALL_CPUS'
+        ],
         callback=gdal.TermProgress_nocb
     )
     if out_final_tmp.exists():
@@ -704,10 +692,11 @@ def mosaic_stack_clip_s2(
     track: Optional[str] = None,
     orbit: Optional[int] = None,
     target_epsg: int = 3857,
-    doys: List[int] = DEFAULT_DOYS,
+    doys: Optional[List[int]] = None,
     max_workers: int = 8,
     overwrite: bool = False,
-    build_overviews: bool = True
+    build_overviews: bool = True,
+    target_year: Optional[int] = None,
 ):
     if track:
         norm_track = track.replace('\\', '/')
@@ -715,7 +704,9 @@ def mosaic_stack_clip_s2(
             c_code = norm_track.split('/')[0]
         else:
             c_code = norm_track.split('_')[0]
-        mosaic_stack_clip_single_track(norm_track, c_code, target_epsg, doys, max_workers, overwrite, build_overviews)
+        mosaic_stack_clip_single_track(
+            norm_track, c_code, target_epsg, doys, max_workers, overwrite, build_overviews, target_year=target_year
+        )
     elif country:
         country_code = country.upper()
         if orbit is not None:
@@ -727,11 +718,15 @@ def mosaic_stack_clip_s2(
             for o_num in orbits:
                 track_name = f"{country_code}/orbit_{o_num}"
                 try:
-                    mosaic_stack_clip_single_track(track_name, country_code, target_epsg, doys, max_workers, overwrite, build_overviews)
+                    mosaic_stack_clip_single_track(
+                        track_name, country_code, target_epsg, doys, max_workers, overwrite, build_overviews, target_year=target_year
+                    )
                 except Exception as e:
                     logging.error(f"Error processing track {track_name}: {e}")
         else:
-            mosaic_stack_clip_single_track(country_code, country_code, target_epsg, doys, max_workers, overwrite, build_overviews)
+            mosaic_stack_clip_single_track(
+                country_code, country_code, target_epsg, doys, max_workers, overwrite, build_overviews, target_year=target_year
+            )
 
 
 def main():
@@ -739,8 +734,9 @@ def main():
     parser.add_argument('-c', '--country', default=None, help="Country code, e.g. PL, NL, FR, PT, AT")
     parser.add_argument('-t', '--track', default=None, help="Track path, e.g. NL/orbit_88")
     parser.add_argument('-o', '--orbit', type=int, default=None, help="Optional single orbit number")
-    parser.add_argument('--epsg', type=int, default=3857, help="Target EPSG code (default: 3857)")
-    parser.add_argument('--doys', nargs='+', type=int, default=DEFAULT_DOYS, help="List of target DOYs")
+    parser.add_argument('--epsg', '--target_epsg', dest='epsg', type=int, default=3857, choices=[3857, 3035], help="Target EPSG code (default: 3857, opt-in: 3035)")
+    parser.add_argument('--doys', nargs='+', type=int, default=None, help="List of target DOYs (default: auto-detected regional profile)")
+    parser.add_argument('--year', type=int, default=None, help="Target harvest year to assemble (e.g. 2026)")
     parser.add_argument('--threads', type=int, default=8, help="Worker threads (default: 8)")
     parser.add_argument('--overwrite', action='store_true', help="Force re-mosaicking and overwrite existing rasters")
     parser.add_argument('--no_overviews', action='store_true', help="Skip building pyramid overviews")
@@ -758,7 +754,8 @@ def main():
         doys=args.doys,
         max_workers=args.threads,
         overwrite=args.overwrite,
-        build_overviews=not args.no_overviews
+        build_overviews=not args.no_overviews,
+        target_year=args.year,
     )
 
 

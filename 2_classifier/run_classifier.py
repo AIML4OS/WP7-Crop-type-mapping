@@ -157,6 +157,7 @@ def run_pipeline(
     slic_compactness: float = 0.05,
     slic_rag_thresh: float = 0.02,
     enable_slic_rag: bool = False,
+    spatial_block_km: float = 0.0,
     overwrite: bool = False
 ):
     norm_track = track.replace('\\', '/')
@@ -207,6 +208,7 @@ def run_pipeline(
     pipeline = s1s2_mod.ProcessingPipelineS1S2(
         track=norm_track,
         seg_mode=seg_mode,
+        classifier_model=classifier_model,
         mlp_weight=mlp_weight,
         s1_override=s1_override,
         s2_override=s2_override,
@@ -216,6 +218,7 @@ def run_pipeline(
         slic_compactness=slic_compactness,
         slic_rag_thresh=slic_rag_thresh,
         enable_slic_rag=enable_slic_rag,
+        spatial_block_km=spatial_block_km,
         overwrite=overwrite
     )
 
@@ -350,7 +353,9 @@ def interactive_setup_wizard():
   [8] Stage 8: Calculate accuracy metrics & export Excel report
 ============================================================""")
     stage_choice = input(" Enter choice [A/I/1-8] (default: A): ").strip().upper()
-    if stage_choice == '' or stage_choice == 'I':
+    if stage_choice == '':
+        stage_choice = 'A'
+    elif stage_choice == 'I':
         stage_choice = None
 
     if selected_country and not selected_track:
@@ -376,6 +381,28 @@ def interactive_setup_wizard():
             mlp_weight=mlp_weight,
             lpis_vector=lpis_vector
         )
+
+
+def _rebuild_pipeline(pipeline, seg_mode: str, classifier_model: str):
+    """Re-instantiates ProcessingPipelineS1S2 so all derived output paths reflect updated seg_mode or classifier_model."""
+    cls_type = type(pipeline)
+    w_arg = 1.0 if classifier_model == 'mlp' else (0.0 if classifier_model == 'xgb' else getattr(pipeline, 'mlp_weight', 'auto'))
+    return cls_type(
+        track=pipeline.track,
+        seg_mode=seg_mode,
+        classifier_model=classifier_model,
+        mlp_weight=w_arg,
+        s1_override=str(pipeline.s1_ras) if getattr(pipeline, 's1_ras', None) else None,
+        s2_override=str(pipeline.s2_ras) if getattr(pipeline, 's2_ras', None) else None,
+        nisar_override=str(pipeline.nisar_ras) if getattr(pipeline, 'nisar_ras', None) else None,
+        lpis_vector=getattr(pipeline, 'lpis_vector_override', None),
+        slic_segment_ha=getattr(pipeline, 'slic_segment_ha', None),
+        slic_compactness=getattr(pipeline, 'slic_compactness', 0.05),
+        slic_rag_thresh=getattr(pipeline, 'slic_rag_thresh', 0.02),
+        enable_slic_rag=getattr(pipeline, 'enable_slic_rag', False),
+        spatial_block_km=getattr(pipeline, 'spatial_block_km', 0.0),
+        overwrite=getattr(pipeline, 'overwrite', False),
+    )
 
 
 def interactive_menu(pipeline, country: str, track: str, classifier_model: str = 'mlpxgb_presto'):
@@ -424,11 +451,13 @@ def interactive_menu(pipeline, country: str, track: str, classifier_model: str =
             elif choice == '8': pipeline.stage_8_calculate_metrics()
             elif choice == 'M':
                 idx = (seg_modes.index(pipeline.seg_mode) + 1) % len(seg_modes)
-                pipeline.seg_mode = seg_modes[idx]
+                new_seg = seg_modes[idx]
+                pipeline = _rebuild_pipeline(pipeline, new_seg, classifier_model)
                 print(f"\n    Segmentation mode switched to: {pipeline.seg_mode.upper()}")
             elif choice == 'C':
                 idx = (cls_models.index(classifier_model) + 1) % len(cls_models) if classifier_model in cls_models else 0
                 classifier_model = cls_models[idx]
+                pipeline = _rebuild_pipeline(pipeline, pipeline.seg_mode, classifier_model)
                 print(f"\n    Classifier model switched to: {classifier_model.upper()}")
             elif choice == 'A':
                 if hasattr(pipeline, 'run_all'):
@@ -494,6 +523,7 @@ Examples:
     parser.add_argument('--slic_rag_thresh', type=float, default=0.02, help="Region Adjacency Graph (RAG) spectral fusion distance threshold for SLIC (default: 0.02)")
     parser.add_argument('--enable_slic_rag', action='store_true', default=False, help="Enable experimental Region Adjacency Graph (RAG) spectral fusion pass for SLIC (default: False)")
     parser.add_argument('--no_slic_rag', action='store_true', help="Explicitly disable Region Adjacency Graph (RAG) spectral fusion pass for SLIC")
+    parser.add_argument('--spatial_block_km', type=float, default=0.0, help="Optional spatial block size in km for leak-free train/val split (default: 0.0 = segment-grouped)")
     parser.add_argument('--overwrite', action='store_true', help="Force re-generation of feature vectors, model training, and classification maps")
 
     args = parser.parse_args()
@@ -541,6 +571,7 @@ Examples:
             slic_compactness=args.slic_compactness,
             slic_rag_thresh=args.slic_rag_thresh,
             enable_slic_rag=slic_rag_enabled,
+            spatial_block_km=args.spatial_block_km,
             overwrite=args.overwrite
         )
 

@@ -8,6 +8,6 @@ export AIML_AUX_DIR="/data/projects/WP7-Crop-type-mapping/auxiliary_files"
 export S1_REPO_PATH="/eodata/Sentinel-1/SAR/IW_GRDH_1S"
 export S2_REPO_PATH="/eodata/Sentinel-2/MSI/L2A"
 export KMP_DUPLICATE_LIB_OK="TRUE"
-export OMP_NUM_THREADS="8"
+export OMP_NUM_THREADS="4"
 
 echo "[OK] AIML CropMapper Linux environment variables configured."

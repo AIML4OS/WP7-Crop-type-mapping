@@ -164,19 +164,67 @@ class CalculateTrackNISAR:
 
             tracks = list(by_track.keys())
             combos = []
-            for r in range(1, len(tracks) + 1):
-                for combo in combinations(tracks, r):
-                    if not _is_contiguous(combo):
-                        continue
-                    u_combo = ogr.Geometry(ogr.wkbMultiPolygon)
-                    combo_dates = []
-                    for t in combo:
-                        u_combo = u_combo.Union(t_geom[t])
-                        combo_dates.extend([t_dates[t][0], t_dates[t][1]])
-                    inter = aoi_geom.Intersection(u_combo)
-                    cov = (inter.GetArea() / aoi_area) * 100.0 if inter else 0.0
-                    span_days = (max(combo_dates) - min(combo_dates)).days if combo_dates else 0
-                    combos.append((round(cov, 2), len(combo), span_days, cov, combo))
+            if len(tracks) <= 10:
+                for r in range(1, len(tracks) + 1):
+                    for combo in combinations(tracks, r):
+                        if not _is_contiguous(combo):
+                            continue
+                        u_combo = ogr.Geometry(ogr.wkbMultiPolygon)
+                        combo_dates = []
+                        for t in combo:
+                            u_combo = u_combo.Union(t_geom[t])
+                            combo_dates.extend([t_dates[t][0], t_dates[t][1]])
+                        inter = aoi_geom.Intersection(u_combo)
+                        cov = (inter.GetArea() / aoi_area) * 100.0 if inter else 0.0
+                        span_days = (max(combo_dates) - min(combo_dates)).days if combo_dates else 0
+                        combos.append((round(cov, 2), len(combo), span_days, cov, combo))
+            else:
+                # Greedy polynomial-time set cover for large European countries (N > 10 tracks)
+                remaining_aoi = aoi_geom.Clone()
+                selected = []
+                used = set()
+                u_sel = ogr.Geometry(ogr.wkbMultiPolygon)
+                sel_dates = []
+                cur_cov = 0.0
+                while len(selected) < len(tracks) and cur_cov < min_aoi_cov:
+                    best_t = None
+                    best_gain = 0.0
+                    best_inter = None
+                    for t in tracks:
+                        if t in used:
+                            continue
+                        g_t = t_geom.get(t)
+                        if not g_t or g_t.IsEmpty():
+                            continue
+                        if selected:
+                            # Require spatial contiguity with current union inside AOI buffer
+                            cand_aoi = t_geom_aoi.get(t)
+                            if not any(
+                                cand_aoi and not cand_aoi.IsEmpty()
+                                and t_geom_aoi.get(s) and not t_geom_aoi[s].IsEmpty()
+                                and cand_aoi.Intersects(t_geom_aoi[s])
+                                for s in selected
+                            ):
+                                continue
+                        inter_rem = remaining_aoi.Intersection(g_t)
+                        gain = (inter_rem.GetArea() / aoi_area) * 100.0 if inter_rem else 0.0
+                        if gain > best_gain:
+                            best_gain = gain
+                            best_t = t
+                            best_inter = inter_rem
+                    if best_t is None or best_gain < 0.1:
+                        break
+                    selected.append(best_t)
+                    used.add(best_t)
+                    u_sel = u_sel.Union(t_geom[best_t])
+                    sel_dates.extend([t_dates[best_t][0], t_dates[best_t][1]])
+                    if best_inter is not None and not best_inter.IsEmpty():
+                        remaining_aoi = remaining_aoi.Difference(t_geom[best_t])
+                    inter_all = aoi_geom.Intersection(u_sel)
+                    cur_cov = (inter_all.GetArea() / aoi_area) * 100.0 if inter_all else 0.0
+                if selected:
+                    span_days = (max(sel_dates) - min(sel_dates)).days if sel_dates else 0
+                    combos.append((round(cur_cov, 2), len(selected), span_days, cur_cov, tuple(selected)))
 
             if not combos:
                 single_tracks = []

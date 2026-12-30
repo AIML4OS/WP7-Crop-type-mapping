@@ -322,13 +322,14 @@ def _odata_query_all(token_manager, filter_str: str, expand: str = "Attributes",
                 if attempt < 2:
                     time.sleep(2.0 * (attempt + 1))
                 else:
-                    return all_items
+                    raise RuntimeError(
+                        f"CDSE OData query failed after 3 attempts (items fetched so far: {len(all_items)}): {exc}"
+                    ) from exc
 
         if last_res is None or last_res.status_code != 200:
             code = last_res.status_code if last_res is not None else "N/A"
             body = last_res.text[:400] if last_res is not None else ""
-            logging.error(f"CDSE OData query failed: {code} - {body}")
-            break
+            raise RuntimeError(f"CDSE OData query failed: HTTP {code} - {body}")
 
         payload = last_res.json()
         all_items.extend(payload.get("value", []))
@@ -375,34 +376,35 @@ def download_product(token_manager, product_id, dest_zip_path):
     part_path = dest_zip_path.with_suffix(dest_zip_path.suffix + ".part")
 
     for attempt in range(3):
-        headers = token_manager.get_headers(force_refresh=(attempt > 0))
-        res = requests.get(download_url, headers=headers, allow_redirects=False, stream=True, timeout=(30, 300))
-        if res.status_code == 401:
-            res.close()
-            logging.info("Token expired during download start. Refreshing...")
-            continue
-
-        if res.status_code in [301, 302, 303, 307, 308]:
-            redirect_url = res.headers["Location"]
-            res.close()
-            res = requests.get(redirect_url, headers=headers, stream=True, timeout=(30, 300))
+        try:
+            headers = token_manager.get_headers(force_refresh=(attempt > 0))
+            res = requests.get(download_url, headers=headers, allow_redirects=False, stream=True, timeout=(30, 300))
             if res.status_code == 401:
                 res.close()
+                logging.info("Token expired during download start. Refreshing...")
                 headers = token_manager.get_headers(force_refresh=True)
+                res = requests.get(download_url, headers=headers, allow_redirects=False, stream=True, timeout=(30, 300))
+
+            if res.status_code in [301, 302, 303, 307, 308]:
+                redirect_url = res.headers["Location"]
+                res.close()
                 res = requests.get(redirect_url, headers=headers, stream=True, timeout=(30, 300))
+                if res.status_code == 401:
+                    res.close()
+                    headers = token_manager.get_headers(force_refresh=True)
+                    res = requests.get(redirect_url, headers=headers, stream=True, timeout=(30, 300))
 
-        if res.status_code in (429, 500, 502, 503, 504) and attempt < 2:
-            res.close()
-            time.sleep(3.0 * (attempt + 1))
-            continue
+            if res.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                res.close()
+                time.sleep(3.0 * (attempt + 1))
+                continue
 
-        res.raise_for_status()
-        total_size = int(res.headers.get('content-length', 0))
-        chunk_size = 1024 * 1024  # 1MB chunks
-        downloaded = 0
+            res.raise_for_status()
+            total_size = int(res.headers.get('content-length', 0))
+            chunk_size = 1024 * 1024  # 1MB chunks
+            downloaded = 0
 
-        logging.info(f"Downloading product {product_id} to {dest_zip_path.name} ({total_size / (1024*1024):.1f} MB)...")
-        try:
+            logging.info(f"Downloading product {product_id} to {dest_zip_path.name} ({total_size / (1024*1024):.1f} MB)...")
             with open(part_path, 'wb') as f:
                 for chunk in res.iter_content(chunk_size=chunk_size):
                     if chunk:
@@ -691,13 +693,14 @@ class CDSESentinel1Finder:
     def find_products_by_orbit(self, orbit_num: int, target_geom: ogr.Geometry,
                                start_date: datetime.date, end_date: datetime.date,
                                working_dir: pathlib.Path = None, country_code: str = None,
-                               pass_direction: str = None, exclude_winter: bool = False):
-        """Query CDSE for S1 products matching spatial bounds and download them locally on-demand."""
+                               pass_direction: str = None, exclude_winter: bool = False,
+                               overwrite: bool = False):
+        """Query CDSE for S1 dual-pol VV+VH products matching spatial bounds and download them locally on-demand."""
         bbox_wkt = _geometry_to_bbox_wkt(target_geom)
 
         filter_str = (
             "Collection/Name eq 'SENTINEL-1' "
-            "and contains(Name, 'IW_GRDH_1S') "
+            "and contains(Name, 'IW_GRDH_1SDV') "
             "and not contains(Name, '_COG.SAFE') "
             f"and ContentDate/Start ge {start_date.isoformat()}T00:00:00.000Z "
             f"and ContentDate/Start le {end_date.isoformat()}T23:59:59.999Z "
@@ -801,7 +804,7 @@ class CDSESentinel1Finder:
                 )
                 continue
 
-            if working_dir and country_code:
+            if working_dir and country_code and not overwrite:
                 date_str_formatted = prod_date.strftime("%Y%m%d")
                 final_output_dir = working_dir / country_code / f"orbit_{orbit_num}" / "slice_assembly"
                 if safe_is_dir(final_output_dir):
@@ -823,6 +826,8 @@ class CDSESentinel1Finder:
                         continue
 
             local_safe_paths = []
+            slice_failed = False
+            expected_slices = len(date_groups[prod_date])
             for p in date_groups[prod_date]:
                 p_name = p["Name"]
                 if p_name.endswith(".SAFE"):
@@ -865,11 +870,19 @@ class CDSESentinel1Finder:
                         local_safe_paths.append(local_safe_path)
                     except Exception as ex:
                         logging.error(f"Failed to download/extract {p_name}: {ex}")
+                        slice_failed = True
                         if safe_exists(zip_path):
                             zip_path.unlink()
                         if safe_exists(local_safe_path):
                             shutil.rmtree(local_safe_path, ignore_errors=True)
-                        continue
+                        break
+
+            if slice_failed or len(local_safe_paths) < expected_slices:
+                logging.warning(
+                    f"   [SKIP DATE {prod_date}] Aborting incomplete CDSE pass "
+                    f"({len(local_safe_paths)}/{expected_slices} slices available) to avoid partial swath corruption."
+                )
+                continue
 
             if local_safe_paths:
                 yield prod_date, local_safe_paths
@@ -1087,6 +1100,8 @@ def process_orbit_cdse(
     max_workers: int = 4,
     engine: str = "python",
     overwrite: bool = False,
+    target_epsg: int = 3857,
+    apply_gamma0_norm: bool = False,
 ):
     """Programmatic API to query, download, calibrate, and slice a Sentinel-1 orbit from CDSE."""
     start = datetime.datetime.strptime(start_date, "%Y-%m-%d").date() if isinstance(start_date, str) else start_date
@@ -1125,7 +1140,8 @@ def process_orbit_cdse(
         f"Range: {start} to {end}, Exclude Winter: {exclude_winter}) ---"
     )
     for date_obj, found_safes in finder.find_products_by_orbit(
-        orbit, country_geom, start, end, working_dir=work_dir, country_code=country_code, exclude_winter=exclude_winter
+        orbit, country_geom, start, end, working_dir=work_dir, country_code=country_code,
+        exclude_winter=exclude_winter, overwrite=overwrite
     ):
         date_str = date_obj.strftime("%Y%m%d")
         logging.info(f"Processing {len(found_safes)} products for date {date_obj}")
@@ -1138,6 +1154,8 @@ def process_orbit_cdse(
                 country_geom_4326=country_geom,
                 dem_manager=dem_mgr,
                 overwrite=overwrite,
+                target_epsg=target_epsg,
+                apply_gamma0_norm=apply_gamma0_norm,
             )
         else:
             calibrated_files = run_calibration_stage(track_name, found_safes, work_dir)

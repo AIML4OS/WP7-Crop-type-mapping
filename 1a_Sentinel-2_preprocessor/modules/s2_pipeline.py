@@ -69,7 +69,9 @@ except Exception:
 import shutil
 
 
-def try_reuse_existing_country_s2_stack(track_name: str, country_code: str, overwrite: bool = False) -> bool:
+def try_reuse_existing_country_s2_stack(
+    track_name: str, country_code: str, overwrite: bool = False, expected_bands: int = 126
+) -> bool:
     """
     Checks if a valid orbit-clipped multi-temporal S2 stack for this specific track already exists.
     Since each orbit has its own distinct S1 swath footprint, stacks from different orbits are never reused across orbits.
@@ -82,12 +84,15 @@ def try_reuse_existing_country_s2_stack(track_name: str, country_code: str, over
         return False
 
     for cand in sorted(dest_proc_dir.glob("*_S2_timeseries.tif")):
-        if cand.exists() and cand.stat().st_size > 100 * 1024 * 1024 and not cand.name.endswith(".tmp.tif"):
+        if cand.exists() and cand.stat().st_size > 1024 and not cand.name.endswith(".tmp.tif"):
             try:
                 ds_check = gdal.Open(str(cand))
-                if ds_check and ds_check.RasterCount >= 126 and ds_check.GetMetadataItem("ORBIT_CLIPPED") == "1":
+                if ds_check and ds_check.RasterCount == expected_bands and ds_check.GetMetadataItem("ORBIT_CLIPPED") == "1":
                     ds_check = None
-                    logging.info(f"Target orbit-clipped Sentinel-2 stack {cand.name} already exists and is complete ({cand.stat().st_size / (1024**3):.1f} GB). Skipping S2 pipeline!")
+                    logging.info(
+                        f"Target orbit-clipped Sentinel-2 stack {cand.name} already exists and is complete "
+                        f"({expected_bands} bands, {cand.stat().st_size / (1024**3):.2f} GB). Skipping S2 pipeline!"
+                    )
                     return True
                 ds_check = None
             except Exception:
@@ -103,13 +108,17 @@ def run_s2_pipeline_for_orbit(
     source: str = "creodias",
     mode: str = "all",
     cloud_cover: float = 80.0,
-    doys: list = time_series.DEFAULT_DOYS,
+    doys: Optional[list] = None,
     threads: int = 4,
     all_scenes_cache: Optional[list] = None,
     overwrite: bool = False,
     enable_whittaker: bool = DEFAULT_ENABLE_WHITTAKER,
     whittaker_lambda: float = DEFAULT_WHITTAKER_LAMBDA
 ):
+    if doys is None:
+        doys = time_series.get_regional_doys(country_code)
+    expected_bands = len(doys) * 9
+    target_year = end_date.year if end_date else None
     track_name = f"{country_code}/orbit_{orbit_num}"
     logging.info(f"\n################################################################################")
     logging.info(f" >>> STARTING S2 PIPELINE FOR TRACK: {track_name} (Orbit {orbit_num}) <<<")
@@ -117,7 +126,7 @@ def run_s2_pipeline_for_orbit(
 
     # Step 0: Check if a matching country-wide S2 stack already exists in another orbit / repository
     if not overwrite:
-        if try_reuse_existing_country_s2_stack(track_name, country_code, overwrite=overwrite):
+        if try_reuse_existing_country_s2_stack(track_name, country_code, overwrite=overwrite, expected_bands=expected_bands):
             logging.info(f" >>> FINISHED S2 PIPELINE FOR TRACK: {track_name} (Reused Country S2 Stack) <<<\n")
             return
 
@@ -161,7 +170,10 @@ def run_s2_pipeline_for_orbit(
             max_workers=threads,
             overwrite=overwrite,
             enable_whittaker=enable_whittaker,
-            whittaker_lambda=whittaker_lambda
+            whittaker_lambda=whittaker_lambda,
+            start_date=start_date,
+            end_date=end_date,
+            target_year=target_year,
         )
 
         # Step 3: Mosaic, Reproject, Clip, and Stack
@@ -171,7 +183,8 @@ def run_s2_pipeline_for_orbit(
             country_code=country_code,
             doys=doys,
             max_workers=threads,
-            overwrite=overwrite
+            overwrite=overwrite,
+            target_year=target_year,
         )
 
     logging.info(f" >>> FINISHED S2 PIPELINE FOR TRACK: {track_name} <<<\n")
@@ -185,7 +198,7 @@ def run_s2_pipeline_for_track(
     source: str = "creodias",
     mode: str = "all",
     cloud_cover: float = 80.0,
-    doys: list = time_series.DEFAULT_DOYS,
+    doys: Optional[list] = None,
     threads: int = 4,
     all_scenes_cache: Optional[list] = None,
     overwrite: bool = False,
@@ -220,7 +233,7 @@ def run_s2_master_pipeline(
     source: str = "creodias",
     mode: str = "all",
     cloud_cover: float = 80.0,
-    doys: list = time_series.DEFAULT_DOYS,
+    doys: Optional[list] = None,
     threads: int = 8,
     repo_path: Optional[str] = None,
     overwrite: bool = False,
@@ -228,6 +241,8 @@ def run_s2_master_pipeline(
     whittaker_lambda: float = DEFAULT_WHITTAKER_LAMBDA
 ):
     country_code = country.upper() if country else (track.split('/')[0].upper() if track else "PL")
+    if doys is None:
+        doys = time_series.get_regional_doys(country_code)
 
     if repo_path:
         extract_creodias.S2_REPO_PATH = Path(repo_path)
@@ -315,13 +330,17 @@ def run_s2_master_pipeline(
                         max_workers=threads,
                         overwrite=overwrite,
                         enable_whittaker=enable_whittaker,
-                        whittaker_lambda=whittaker_lambda
+                        whittaker_lambda=whittaker_lambda,
+                        start_date=start_date,
+                        end_date=end_date,
+                        target_year=end_date.year if end_date else None,
                     )
                     mosaic_stack.mosaic_stack_clip_s2(
                         country=country_code,
                         doys=doys,
                         max_workers=threads,
-                        overwrite=overwrite
+                        overwrite=overwrite,
+                        target_year=end_date.year if end_date else None,
                     )
 
         logging.info(f"\n=====================================================================")
@@ -339,7 +358,7 @@ def main():
     parser.add_argument('--source', choices=['creodias', 'cdse'], default='creodias', help="Data source: 'creodias' (Y: drive) or 'cdse' (Copernicus API)")
     parser.add_argument('-m', '--mode', choices=['all', 'download', 'process', 'download_only', 'process_only'], default='all', help="Execution mode")
     parser.add_argument('--cloud_cover', type=float, default=80.0, help="Maximum cloud cover (0-100, default: 80)")
-    parser.add_argument('--doys', nargs='+', type=int, default=time_series.DEFAULT_DOYS, help="List of target DOY integers")
+    parser.add_argument('--doys', nargs='+', type=int, default=None, help="List of target DOY integers (default: regional profile)")
     parser.add_argument('--threads', type=int, default=8, help="Worker threads (default: 8)")
     parser.add_argument('--repo_path', type=str, default=None, help="Override CREODIAS repository path")
     parser.add_argument('--overwrite', action='store_true', help="Force overwrite of existing mosaics/stacks")
@@ -348,7 +367,7 @@ def main():
     parser.set_defaults(whittaker=DEFAULT_ENABLE_WHITTAKER)
     parser.add_argument('--whittaker_lambda', type=float, default=DEFAULT_WHITTAKER_LAMBDA, help=f"Smoothing penalty lambda for Whittaker (default: {DEFAULT_WHITTAKER_LAMBDA})")
     parser.add_argument('--username', default=download_cdse.CDSE_USERNAME, help="CDSE Username")
-    parser.add_argument('--password', default=download_cdse.CDSE_PASSWORD, help="CDSE Password")
+    parser.add_argument('--password', default=download_cdse.CDSE_PASSWORD, help="CDSE Password (prefer CDSE_PASSWORD env var or config_s2.json)")
 
     args = parser.parse_args()
 
@@ -357,7 +376,8 @@ def main():
 
     if args.username:
         download_cdse.CDSE_USERNAME = args.username
-    if args.password:
+    if args.password and args.password != download_cdse.CDSE_PASSWORD:
+        logging.warning("Passing --password via CLI exposes credentials in process lists; prefer CDSE_PASSWORD env var or config_s2.json.")
         download_cdse.CDSE_PASSWORD = args.password
 
     run_s2_master_pipeline(

@@ -31,11 +31,20 @@ from typing import List, Dict, Optional, Tuple
 
 import numpy as np
 from osgeo import gdal
+from scipy.ndimage import binary_dilation
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+from common.europe_config import (
+    COUNTRY_ORBITS,
+    DEFAULT_DOYS,
+    REGIONAL_DOYS,
+    get_regional_doys,
+)
 
 # ================= CONFIGURATION =================
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 BASE_DIR = Path(os.environ.get("AIML_WORKING_DIR", str(_PROJECT_ROOT / "workingDirs")))
-DEFAULT_DOYS = [80, 105, 119, 132, 146, 161, 175, 189, 203, 217, 231, 252, 273, 287]
 S2_SPECTRAL_BANDS = ['B02', 'B03', 'B04', 'B05', 'B06', 'B07', 'B8A', 'B11', 'B12']
 
 DEFAULT_ENABLE_WHITTAKER = True
@@ -57,24 +66,47 @@ try:
 except Exception:
     pass
 
-REGIONAL_DOYS = {
-    'CONTINENTAL_CENTRAL': [80, 105, 119, 132, 146, 161, 175, 189, 203, 217, 231, 252, 273, 287],
-    'TRANSITIONAL_FR': [55, 70, 85, 105, 119, 132, 146, 161, 175, 189, 203, 217, 231, 252, 273, 287],
-    'MEDITERRANEAN': [45, 65, 85, 105, 120, 135, 150, 165, 180, 200, 220, 240, 260, 280],
-    'NORTHERN': [105, 120, 135, 150, 165, 180, 195, 210, 225, 240, 255, 270, 285, 300]
-}
+# Regional DOYs and COUNTRY_ORBITS sourced from common/europe_config.py
 
 
-def get_regional_doys(country_code: str) -> List[int]:
-    """Returns the optimal phenological DOY sequence for the specified country."""
-    c = country_code.upper()
-    if c == 'FR':
-        return REGIONAL_DOYS['TRANSITIONAL_FR']
-    elif c in {'PT', 'ES', 'IT', 'EL', 'GR', 'CY', 'MT', 'HR', 'AL', 'TR', 'ME', 'MK'}:
-        return REGIONAL_DOYS['MEDITERRANEAN']
-    elif c in {'SE', 'FI', 'EE', 'LT', 'LV', 'NO', 'IS'}:
-        return REGIONAL_DOYS['NORTHERN']
-    return REGIONAL_DOYS['CONTINENTAL_CENTRAL']
+def _solve_weighted_whittaker(
+    Y_sub: np.ndarray,
+    W_sub: np.ndarray,
+    DTD: np.ndarray,
+    lmbda: float,
+) -> np.ndarray:
+    """
+    Solves (diag(w) + lambda * D^T D) z = w * y grouped by unique weight patterns
+    so missing dates (weight=0) never pull smoothed curves toward zero reflectance.
+    """
+    T, N = Y_sub.shape
+    Z = Y_sub.copy()
+    # Group columns by exact weight vector rounded to 3 decimals
+    W_key = np.round(W_sub, 3)
+    # Use bytes view of transposed contiguous array for O(N) grouping
+    W_t = np.ascontiguousarray(W_key.T)
+    dtype_row = np.dtype((np.void, W_t.dtype.itemsize * T))
+    keys = W_t.view(dtype_row).ravel()
+    _, inv, counts = np.unique(keys, return_inverse=True, return_counts=True)
+    order = np.argsort(inv)
+    split_pts = np.cumsum(counts)[:-1]
+    groups = np.split(order, split_pts)
+
+    reg = float(lmbda) * DTD
+    for col_idx in groups:
+        if len(col_idx) == 0:
+            continue
+        w_vec = W_sub[:, col_idx[0]].astype(np.float64)
+        if np.sum(w_vec > 0) < 2:
+            continue
+        A = np.diag(w_vec) + reg.astype(np.float64)
+        try:
+            inv_A = np.linalg.inv(A).astype(np.float32)
+        except np.linalg.LinAlgError:
+            inv_A = np.linalg.pinv(A).astype(np.float32)
+        rhs = (w_vec.astype(np.float32)[:, None]) * Y_sub[:, col_idx]
+        Z[:, col_idx] = inv_A @ rhs
+    return Z
 
 
 def whittaker_smooth_series(
@@ -84,17 +116,9 @@ def whittaker_smooth_series(
     doys: Optional[List[int]] = None
 ) -> np.ndarray:
     """
-    Vectorized robust penalized least-squares Whittaker smoother for satellite reflectance stacks.
-    Filters residual cloud spikes, shadow dips, and atmospheric fluctuations across the DOY sequence.
-
-    Args:
-        y_stack: (T, H, W) or (T, N) float32 multi-temporal reflectance array.
-        lmbda: Smoothing penalty parameter (default: 15.0).
-        d: Difference order (default: 2, penalizes second derivative / acceleration).
-        doys: Optional list of target DOYs of length T to account for non-uniform DOY spacing.
-
-    Returns:
-        Smoothed array matching the shape of y_stack.
+    Vectorized weighted penalized least-squares Whittaker smoother for satellite reflectance stacks.
+    Missing observations (0) receive weight 0.0 so gaps never pull curves toward zero.
+    Pass 2 downweights only downward residual cloud-shadow dips without flattening real harvests.
     """
     T = y_stack.shape[0]
     if T < 4:
@@ -103,12 +127,14 @@ def whittaker_smooth_series(
     orig_shape = y_stack.shape
     Y = y_stack.reshape(T, -1).astype(np.float32)
 
-    # Active mask: skip nodata pixels (all zeroes across all dates)
-    valid_px = np.any(Y > 0, axis=0)
+    # Active mask: pixels with at least 2 valid observations across the series
+    W_all = (Y > 0).astype(np.float32)
+    valid_px = np.sum(W_all, axis=0) >= 2
     if not np.any(valid_px):
         return y_stack
 
     Y_valid = Y[:, valid_px]
+    W1 = W_all[:, valid_px]
 
     # Second-order difference operator D of shape (T-d, T), weighted by actual DOY intervals if provided
     if doys is not None and len(doys) == T and d == 2:
@@ -128,28 +154,21 @@ def whittaker_smooth_series(
         D = np.diff(E, n=d, axis=0)
     DTD = (D.T @ D).astype(np.float32)
 
-    # Pass 1: Global smooth curve
-    A1 = np.eye(T, dtype=np.float32) + lmbda * DTD
-    inv_A1 = np.linalg.inv(A1)
-    Z1 = inv_A1 @ Y_valid
+    # Pass 1: Weighted smooth curve (missing dates receive W=0)
+    Z1 = _solve_weighted_whittaker(Y_valid, W1, DTD, lmbda)
 
-    # Pass 2: Outlier detection & downweighting
-    # Cloud spikes: positive deviations exceeding max(20% of baseline, 300 DN)
-    # Shadow dips: negative deviations dropping below 20% of baseline
-    residuals = Y_valid - Z1
-    spike_thresh = np.maximum(0.20 * Z1, 300.0)
-    is_outlier = (residuals > spike_thresh) | (residuals < -spike_thresh)
+    # Pass 2: Downweight only downward residual cloud-shadow dips (> 20% below baseline & > 300 DN)
+    # Preserves abrupt upward/harvest transitions without flattening real phenological shifts.
+    dip_thresh = np.maximum(0.20 * np.maximum(Z1, 1.0), 300.0)
+    is_dip_outlier = (W1 > 0.0) & ((Z1 - Y_valid) > dip_thresh)
 
-    if not np.any(is_outlier):
+    if not np.any(is_dip_outlier):
         out = Y.copy()
         out[:, valid_px] = Z1
         return out.reshape(orig_shape)
 
-    # Fast vectorized CPU 2-pass: replace outliers with baseline estimate and re-solve
-    # Pure NumPy implementation avoids PyTorch CUDA driver deadlocks in multi-threaded tile processing
-    Y_cleaned = Y_valid.copy()
-    Y_cleaned[is_outlier] = Z1[is_outlier]
-    Z_final = inv_A1 @ Y_cleaned
+    W2 = np.where(is_dip_outlier, 0.05, W1).astype(np.float32)
+    Z_final = _solve_weighted_whittaker(Y_valid, W2, DTD, lmbda)
 
     out = Y.copy()
     out[:, valid_px] = Z_final
@@ -161,18 +180,20 @@ def apply_whittaker_smoothing_to_tile(
     doys: List[int],
     bands: List[str] = S2_SPECTRAL_BANDS,
     lmbda: float = DEFAULT_WHITTAKER_LAMBDA,
-    max_block_size: int = 2048
+    max_block_size: int = 2048,
+    year: Optional[int] = None,
 ) -> bool:
     """
-    Applies Whittaker smoothing across all target DOY rasters for each spectral band of a tile.
-    Reads in 2048x2048 blocks, applies whittaker_smooth_series, and updates GeoTIFFs on disk.
+    Applies weighted Whittaker smoothing across all target DOY rasters for each spectral band.
+    Writes atomically via temporary .tif.tmp files to prevent double-smoothing on crashes.
     """
     if len(doys) < 4:
         return False
 
     day_folders = []
     for doy in doys:
-        matching = list(tile_synthetic_dir.glob(f"day{doy}_*"))
+        pattern = f"day{doy}_{int(year)}" if year is not None else f"day{doy}_*"
+        matching = sorted(tile_synthetic_dir.glob(pattern))
         if matching:
             day_folders.append(matching[0])
 
@@ -187,77 +208,65 @@ def apply_whittaker_smoothing_to_tile(
             continue
         logging.info(f"    [WHITTAKER SMOOTHING] {tile_synthetic_dir.parent.name}: Band {band} ({b_idx}/{len(bands)})...")
 
-        ds_list = [gdal.Open(str(bf), gdal.GA_Update) for bf in band_files]
+        ds_list = [gdal.Open(str(bf), gdal.GA_ReadOnly) for bf in band_files]
         if any(ds is None for ds in ds_list):
-            for ds in ds_list:
-                if ds: ds = None
+            for i in range(len(ds_list)):
+                ds_list[i] = None
+            ds_list.clear()
             continue
 
         cols = ds_list[0].RasterXSize
         rows = ds_list[0].RasterYSize
+        gt = ds_list[0].GetGeoTransform()
+        proj = ds_list[0].GetProjection()
+        boa_meta = ds_list[0].GetMetadataItem("BOA_OFFSET_CORRECTED")
 
-        for y in range(0, rows, max_block_size):
-            for x in range(0, cols, max_block_size):
-                xsize = min(max_block_size, cols - x)
-                ysize = min(max_block_size, rows - y)
+        tmp_files = [bf.with_suffix(".tif.tmp") for bf in band_files]
+        drv = gdal.GetDriverByName("GTiff")
+        out_list = []
+        for tf in tmp_files:
+            ods = drv.Create(str(tf), cols, rows, 1, gdal.GDT_UInt16, options=["COMPRESS=LZW", "TILED=YES"])
+            ods.SetGeoTransform(gt)
+            ods.SetProjection(proj)
+            if boa_meta:
+                ods.SetMetadataItem("BOA_OFFSET_CORRECTED", boa_meta)
+            ods.GetRasterBand(1).SetNoDataValue(0)
+            out_list.append(ods)
 
-                block_stack = np.empty((T, ysize, xsize), dtype=np.float32)
-                for t_idx, ds in enumerate(ds_list):
-                    block_stack[t_idx] = ds.GetRasterBand(1).ReadAsArray(x, y, xsize, ysize).astype(np.float32)
+        try:
+            for y in range(0, rows, max_block_size):
+                for x in range(0, cols, max_block_size):
+                    xsize = min(max_block_size, cols - x)
+                    ysize = min(max_block_size, rows - y)
 
-                if np.any(block_stack > 0):
-                    smoothed_block = whittaker_smooth_series(block_stack, lmbda=lmbda, doys=doys)
-                    smoothed_arr = np.clip(smoothed_block, 0, 65535).astype(np.uint16)
-
+                    block_stack = np.empty((T, ysize, xsize), dtype=np.float32)
                     for t_idx, ds in enumerate(ds_list):
-                        ds.GetRasterBand(1).WriteArray(smoothed_arr[t_idx], x, y)
+                        block_stack[t_idx] = ds.GetRasterBand(1).ReadAsArray(x, y, xsize, ysize).astype(np.float32)
 
-        for ds in ds_list:
-            ds.FlushCache()
-            ds = None
+                    if np.any(block_stack > 0):
+                        smoothed_block = whittaker_smooth_series(block_stack, lmbda=lmbda, doys=doys)
+                        smoothed_arr = np.clip(np.round(smoothed_block), 0, 65535).astype(np.uint16)
+                    else:
+                        smoothed_arr = np.zeros((T, ysize, xsize), dtype=np.uint16)
+
+                    for t_idx, ods in enumerate(out_list):
+                        ods.GetRasterBand(1).WriteArray(smoothed_arr[t_idx], x, y)
+        finally:
+            for i in range(len(ds_list)):
+                ds_list[i] = None
+            ds_list.clear()
+            for i in range(len(out_list)):
+                if out_list[i] is not None:
+                    out_list[i].FlushCache()
+                out_list[i] = None
+            out_list.clear()
+
+        for tf, bf in zip(tmp_files, band_files):
+            tf.replace(bf)
 
     return True
 
-COUNTRY_ORBITS = {
-    'AL': [80, 153],  # DESCENDING (100.0%) - 2 orbits
-    'AT': [22, 95, 124, 168],  # DESCENDING (100.0%) - 4 orbits
-    'BE': [37, 110],  # DESCENDING (100.0%) - 2 orbits
-    'BG': [7, 36, 80, 109],  # DESCENDING (100.0%) - 4 orbits
-    'CH': [15, 88],  # ASCENDING (100.0%) - 2 orbits
-    'CY': [94, 167],  # DESCENDING (100.0%) - 2 orbits
-    'CZ': [22, 95, 124],  # DESCENDING (100.0%) - 3 orbits
-    'DE': [66, 95, 139, 168],  # DESCENDING (100.0%) - 4 orbits
-    'DK': [139, 168],  # DESCENDING (100.0%) - 2 orbits
-    'EE': [51, 80],  # DESCENDING (100.0%) - 2 orbits
-    'EL': [7, 36, 80, 109],  # DESCENDING (99.91%) - 4 orbits
-    'ES': [1, 30, 59, 74, 103, 132, 147],  # ASCENDING (100.0%) - 7 orbits (Mainland + Balearics)
-    'FI': [7, 95, 124, 153],  # DESCENDING (100.0%) - 4 orbits
-    'FR': [30, 59, 88, 103, 132, 161],  # ASCENDING (100.0%) - 6 orbits
-    'GR': [7, 36, 80, 109],  # DESCENDING (99.91%) - 4 orbits
-    'HR': [22, 51, 124],  # DESCENDING (100.0%) - 3 orbits
-    'HU': [51, 124, 153],  # DESCENDING (100.0%) - 3 orbits
-    'IE': [1, 74],  # ASCENDING (100.0%) - 2 orbits
-    'IS': [9, 16, 111, 118, 155],  # DESCENDING+ASCENDING (100.0%) - 5 orbits
-    'IT': [15, 44, 88, 117, 146],  # ASCENDING (100.0%) - 5 orbits
-    'LI': [66],  # DESCENDING (100.0%) - 1 orbits
-    'LT': [58, 131],  # ASCENDING (99.95%) - 2 orbits
-    'LU': [37],  # DESCENDING (100.0%) - 1 orbits
-    'LV': [7, 51, 80],  # DESCENDING (100.0%) - 3 orbits
-    'ME': [153],  # DESCENDING (100.0%) - 1 orbits
-    'MK': [80],  # DESCENDING (100.0%) - 1 orbits
-    'MT': [124],  # DESCENDING (100.0%) - 1 orbits
-    'NL': [37, 110],  # DESCENDING (100.0%) - 2 orbits
-    'NO': [8, 37, 66, 124, 153, 168],  # DESCENDING (100.0%) - 6 orbits (Mainland Norway)
-    'PL': [29, 73, 102, 131, 175],  # ASCENDING (100.0%) - 5 orbits
-    'PT': [52, 125],  # DESCENDING (100.0%) - 2 orbits
-    'RO': [29, 58, 102, 131],  # ASCENDING (100.0%) - 4 orbits
-    'RS': [102, 175],  # ASCENDING (100.0%) - 2 orbits
-    'SE': [22, 66, 168],  # DESCENDING (100.0%) - 3 orbits
-    'SI': [22, 124],  # DESCENDING (100.0%) - 2 orbits
-    'SK': [51, 124, 153],  # DESCENDING (100.0%) - 3 orbits
-    'TR': [21, 36, 50, 65, 94, 123, 138, 152, 167],  # DESCENDING (99.96%) - 9 orbits
-    'UK': [23, 52, 81, 154],  # DESCENDING (100.0%) - 4 orbits
-}
+# COUNTRY_ORBITS imported from common.europe_config
 
 logging.basicConfig(
     level=logging.INFO,
@@ -273,18 +282,19 @@ def extract_orbit_from_filepath(filepath: Path) -> str:
 
 
 def get_quick_cloud_pct(scl_path: Optional[Path]) -> float:
-    """Quickly compute cloud percentage of an acquisition over this tile using a 50x50 low-res overview."""
+    """Quickly compute cloud percentage of an acquisition over this tile using a 50x50 low-res overview.
+    Returns 100.0 if the SCL file is missing or unreadable so unmasked/corrupted scenes are never ranked clear."""
     if not scl_path or not scl_path.exists():
-        return 0.0
+        return 100.0
     try:
         ds = gdal.Open(str(scl_path), gdal.GA_ReadOnly)
         if ds is None:
-            return 0.0
+            return 100.0
         # Read low-resolution 50x50 overview for instant evaluation
         arr = ds.GetRasterBand(1).ReadAsArray(buf_xsize=50, buf_ysize=50)
         ds = None
         if arr is None:
-            return 0.0
+            return 100.0
         val = arr[arr > 0]
         if len(val) == 0:
             return 100.0
@@ -292,7 +302,7 @@ def get_quick_cloud_pct(scl_path: Optional[Path]) -> float:
         cloud_cnt = np.sum(np.isin(val, [3, 8, 9, 10, 11]))
         return float(100.0 * cloud_cnt / len(val))
     except Exception:
-        return 0.0
+        return 100.0
 
 
 def extract_date_and_doy_from_filepath(filepath: Path) -> Tuple[datetime.date, int]:
@@ -313,50 +323,61 @@ def extract_date_and_doy_from_filepath(filepath: Path) -> Tuple[datetime.date, i
 
 
 def get_scl_path_for_acq(b02_path: Path) -> Optional[Path]:
-    """Find corresponding Sen2Cor SCL (Scene Classification Layer) 20m raster."""
+    """Find corresponding Sen2Cor SCL (Scene Classification Layer) 20m raster without returning B02 itself."""
     s = str(b02_path)
-    for cand in [
-        s.replace('_B02_20m.tif', '_SCL_20m.tif'),
-        s.replace('_B02_10m.tif', '_SCL_20m.tif'),
-        s.replace('B02_20m', 'SCL_20m'),
-        s.replace('B02_10m', 'SCL_20m'),
-        s.replace('B02', 'SCL')
-    ]:
+    b02_resolved = b02_path.resolve() if b02_path.exists() else b02_path
+    cands = [
+        re.sub(r'_B02_(?:10|20)m\.tif$', '_SCL_20m.tif', s),
+        re.sub(r'_B02(?:_(?:10|20)m)?', '_SCL_20m', s),
+        re.sub(r'B02(?:_(?:10|20)m)?', 'SCL_20m', s),
+        re.sub(r'B02', 'SCL', s),
+    ]
+    for cand in cands:
+        if cand == s:
+            continue
         p = Path(cand)
-        if p.exists() and p.is_file():
+        if p.exists() and p.is_file() and p.resolve() != b02_resolved:
             return p
     parent = b02_path.parent
-    scl_files = list(parent.glob("*SCL*.tif"))
+    scl_files = [sf for sf in sorted(parent.glob("*SCL*.tif")) if sf.resolve() != b02_resolved]
     if scl_files:
         return scl_files[0]
     return None
 
 
 def get_band_path_for_acq(b02_path: Path, band: str) -> Path:
-    """Resolve filepath for specific spectral band given B02 acquisition path."""
+    """Resolve filepath for specific spectral band given B02 acquisition path.
+    Never returns B02 for another band even when input is *_B02_10m.tif."""
+    if band == 'B02':
+        return b02_path
     s = str(b02_path)
-    for cand in [
-        s.replace('_B02_20m', f'_{band}_20m'),
-        s.replace('_B02_10m', f'_{band}_20m'),
-        s.replace('B02_20m', f'{band}_20m'),
-        s.replace('B02', band)
-    ]:
+    b02_resolved = b02_path.resolve() if b02_path.exists() else b02_path
+    cands = [
+        re.sub(r'_B02_(?:10|20)m(\.tif)$', f'_{band}_20m\\1', s),
+        re.sub(r'_B02_(?:10|20)m(\.tif)$', f'_{band}_10m\\1', s),
+        re.sub(r'_B02(?:_(?:10|20)m)?', f'_{band}_20m', s),
+        re.sub(r'B02(?:_(?:10|20)m)?', f'{band}_20m', s),
+        re.sub(r'B02', band, s),
+    ]
+    for cand in cands:
+        if cand == s:
+            continue
         p = Path(cand)
-        if p.exists() and p.is_file():
+        if p.exists() and p.is_file() and p.resolve() != b02_resolved:
             return p
-    return Path(s.replace('B02', band))
+    parent = b02_path.parent
+    matches = [mf for mf in sorted(parent.glob(f"*_{band}_*.tif")) if mf.resolve() != b02_resolved]
+    if matches:
+        return matches[0]
+    return parent / f"__MISSING_{band}__.tif"
 
 
 # Valid Sen2Cor Scene Classification Layer (SCL) land/water classes:
-# 2 = Dark area pixels
-# 4 = Vegetation
-# 5 = Not-vegetated (soils)
-# 6 = Water
-# 7 = Unclassified
-# (Filtered out: 0=NoData, 1=Defective, 3=Cloud shadows, 8=Cloud medium, 9=Cloud high, 10=Thin cirrus, 11=Snow)
-VALID_SCL_CLASSES = [2, 4, 5, 6, 7]
-# Relaxed SCL classes for persistent cloud fallback (excludes opaque medium/high clouds 8, 9 and defective 1)
-RELAXED_SCL_CLASSES = [2, 3, 4, 5, 6, 7, 10, 11]
+# 4 = Vegetation, 5 = Not-vegetated (soils), 6 = Water
+# (Strict mode excludes 2=Dark shadows, 3=Cloud shadows, 7=Unclassified/haze edges, 8/9/10=Clouds, 11=Snow)
+VALID_SCL_CLASSES = [4, 5, 6]
+# Relaxed SCL classes for persistent cloud fallback (excludes opaque clouds 8, 9, cloud shadows 3, cirrus 10, snow 11, defective 1)
+RELAXED_SCL_CLASSES = [2, 4, 5, 6, 7]
 
 
 def _read_s2_band_harmonized(p: Path, target_w: int, target_h: int) -> Optional[np.ndarray]:
@@ -393,18 +414,29 @@ def generate_s2_time_series_for_tile(
     doys: List[int],
     overwrite: bool = False,
     enable_whittaker: bool = DEFAULT_ENABLE_WHITTAKER,
-    whittaker_lambda: float = DEFAULT_WHITTAKER_LAMBDA
+    whittaker_lambda: float = DEFAULT_WHITTAKER_LAMBDA,
+    start_date: Optional[datetime.date] = None,
+    end_date: Optional[datetime.date] = None,
+    target_year: Optional[int] = None,
 ) -> bool:
     clean_tile = tile_name.upper().lstrip('T')
-    b02_paths = list(tile_tif_dir.glob("**/*_B02*.tif"))
+    b02_paths = sorted(tile_tif_dir.glob("**/*_B02*.tif"))
     if not b02_paths:
         logging.warning(f"No B02 GeoTIFFs found in {tile_tif_dir} for tile {tile_name}. Skipping time-series generation.")
         return False
     result_synthetic_dir.mkdir(parents=True, exist_ok=True)
 
+    if start_date is None and end_date is None and target_year is not None:
+        start_date = datetime.date(int(target_year) - 1, 10, 1)
+        end_date = datetime.date(int(target_year), 12, 31)
+
     acquisitions = []
     for b02_p in b02_paths:
         dt, doy = extract_date_and_doy_from_filepath(b02_p)
+        if start_date is not None and dt < start_date:
+            continue
+        if end_date is not None and dt > end_date:
+            continue
         orb = extract_orbit_from_filepath(b02_p)
         scl_p = get_scl_path_for_acq(b02_p)
         cloud_pct = get_quick_cloud_pct(scl_p)
@@ -416,13 +448,23 @@ def generate_s2_time_series_for_tile(
             'cloud_pct': cloud_pct
         })
 
+    if not acquisitions:
+        logging.warning(
+            f"No B02 GeoTIFFs in {tile_tif_dir} matched requested date window "
+            f"[{start_date}..{end_date}] for tile {tile_name}."
+        )
+        return False
+
     acquisitions.sort(key=lambda x: (x['date'].year, x['doy']))
-    summer_years = [a['date'].year for a in acquisitions if 4 <= a['date'].month <= 9]
-    years = [a['date'].year for a in acquisitions]
-    if summer_years:
-        year = max(set(summer_years), key=summer_years.count)
+    if target_year is not None:
+        year = int(target_year)
+    elif end_date is not None:
+        summer_years = [a['date'].year for a in acquisitions if 4 <= a['date'].month <= 9]
+        year = max(set(summer_years), key=summer_years.count) if summer_years else end_date.year
     else:
-        year = max(years) if years else datetime.date.today().year
+        summer_years = [a['date'].year for a in acquisitions if 4 <= a['date'].month <= 9]
+        years = [a['date'].year for a in acquisitions]
+        year = max(set(summer_years), key=summer_years.count) if summer_years else (max(years) if years else datetime.date.today().year)
     ref_jan1 = datetime.date(year, 1, 1)
     for acq in acquisitions:
         # Express DOY monotonically relative to the main harvest year so autumn (year - 1)
@@ -447,16 +489,15 @@ def generate_s2_time_series_for_tile(
     for orb in acquisitions_by_orbit:
         acquisitions_by_orbit[orb].sort(key=lambda x: x['doy'])
 
+    max_temporal_gap_days = 45
+
     def _sort_candidates(cands: List[dict], target: int, is_before: bool) -> List[dict]:
-        # Prioritize low cloud acquisitions (cloud_pct <= 60%) closest to target DOY
-        clear_c = [a for a in cands if a.get('cloud_pct', 0.0) <= 60.0]
-        cloudy_c = [a for a in cands if a.get('cloud_pct', 0.0) > 60.0]
-        if is_before:
-            clear_c.sort(key=lambda a: abs(target - a['doy']))
-            cloudy_c.sort(key=lambda a: (a.get('cloud_pct', 100.0), abs(target - a['doy'])))
-        else:
-            clear_c.sort(key=lambda a: abs(a['doy'] - target))
-            cloudy_c.sort(key=lambda a: (a.get('cloud_pct', 100.0), abs(a['doy'] - target)))
+        # Joint temporal-proximity and cloud-score ranking: avoids picking a 60-day-old
+        # 10%-cloud scene ahead of a 1-day-old mostly-clear scene.
+        clear_c = [a for a in cands if a.get('cloud_pct', 100.0) <= 75.0]
+        cloudy_c = [a for a in cands if a.get('cloud_pct', 100.0) > 75.0]
+        clear_c.sort(key=lambda a: abs(target - a['doy']) + 0.5 * a.get('cloud_pct', 100.0))
+        cloudy_c.sort(key=lambda a: (abs(target - a['doy']) + a.get('cloud_pct', 100.0)))
         return clear_c + cloudy_c
 
     for target_doy in doys:
@@ -483,48 +524,57 @@ def generate_s2_time_series_for_tile(
 
             sorted_b = _sort_candidates(cand_b, target_doy, is_before=True)
             sorted_a = _sort_candidates(cand_a, target_doy, is_before=False)
-
-            d1 = sorted_b[0]['doy']
-            d2 = sorted_a[0]['doy']
-            dist = min(abs(target_doy - d1), abs(target_doy - d2))
-            orb_w = 1.0 / (dist + 1.0)
+            strict_b = [a for a in sorted_b if abs(target_doy - a['doy']) <= max_temporal_gap_days] or sorted_b[:1]
+            strict_a = [a for a in sorted_a if abs(a['doy'] - target_doy) <= max_temporal_gap_days] or sorted_a[:1]
 
             orbit_configs.append({
                 'orb': orb,
+                'strict_before': strict_b,
+                'strict_after': strict_a,
                 'before_cands': sorted_b,
                 'after_cands': sorted_a,
-                'orb_weight': orb_w
             })
 
-        # Cache SCL clear masks per DOY & resolution (bounded to 4 entries to cap memory usage)
-        scl_cache: Dict[Tuple[str, int, int, bool], Optional[np.ndarray]] = {}
+        # Cache compact native 20m SCL boolean clear masks (up to 32 entries)
+        scl_cache: Dict[Tuple[str, bool], Optional[np.ndarray]] = {}
 
         def _load_scl_mask(b02_p: Path, target_w: int, target_h: int, relaxed: bool = False) -> Optional[np.ndarray]:
-            k = (str(b02_p), target_w, target_h, relaxed)
+            k = (str(b02_p), relaxed)
             if k in scl_cache:
-                return scl_cache[k]
-            if len(scl_cache) >= 4:
-                scl_cache.pop(next(iter(scl_cache)))
-            scl_p = get_scl_path_for_acq(b02_p)
-            if not scl_p:
-                scl_cache[k] = None
+                m_native = scl_cache[k]
+            else:
+                if len(scl_cache) >= 32:
+                    scl_cache.pop(next(iter(scl_cache)))
+                scl_p = get_scl_path_for_acq(b02_p)
+                if not scl_p:
+                    scl_cache[k] = None
+                    return None
+                ds_scl = gdal.Open(str(scl_p))
+                if not ds_scl:
+                    scl_cache[k] = None
+                    return None
+                scl_arr = ds_scl.GetRasterBand(1).ReadAsArray()
+                ds_scl = None
+                if scl_arr is None:
+                    scl_cache[k] = None
+                    return None
+                allowed = RELAXED_SCL_CLASSES if relaxed else VALID_SCL_CLASSES
+                m_native = np.isin(scl_arr, allowed)
+                if not relaxed:
+                    # 2-pixel (40m at 20m resolution) morphological dilation around cloud/shadow edges
+                    bad_cs = np.isin(scl_arr, [3, 8, 9, 10])
+                    if np.any(bad_cs):
+                        m_native &= ~binary_dilation(bad_cs, iterations=2)
+                scl_cache[k] = m_native
+
+            if m_native is None:
                 return None
-            ds_scl = gdal.Open(str(scl_p))
-            if not ds_scl:
-                scl_cache[k] = None
-                return None
-            scl_arr = ds_scl.GetRasterBand(1).ReadAsArray(
-                0, 0, ds_scl.RasterXSize, ds_scl.RasterYSize,
-                buf_xsize=target_w, buf_ysize=target_h
-            )
-            ds_scl = None
-            if scl_arr is None:
-                scl_cache[k] = None
-                return None
-            allowed = RELAXED_SCL_CLASSES if relaxed else VALID_SCL_CLASSES
-            m = np.isin(scl_arr, allowed)
-            scl_cache[k] = m
-            return m
+            mh, mw = m_native.shape
+            if (mw, mh) == (target_w, target_h):
+                return m_native
+            ry = np.minimum((np.arange(target_h) * mh) // target_h, mh - 1)
+            rx = np.minimum((np.arange(target_w) * mw) // target_w, mw - 1)
+            return m_native[ry[:, None], rx[None, :]]
 
         for band in S2_SPECTRAL_BANDS:
             out_band_file = day_folder / f"{band}.tif"
@@ -551,77 +601,78 @@ def generate_s2_time_series_for_tile(
             accum_fallback_den = np.zeros((band_h, band_w), dtype=np.float32)
 
             for cfg in orbit_configs:
-                orb_w = cfg['orb_weight']
+                strict_b = cfg['strict_before']
+                strict_a = cfg['strict_after']
                 before_cands = cfg['before_cands']
                 after_cands = cfg['after_cands']
 
-                # 1. Build seamless composite before target_doy with strict SCL filtering across all available dates
+                # 1. Build seamless composite before target_doy with strict SCL filtering + 45d gap guard
                 arr_before = np.zeros((band_h, band_w), dtype=np.float32)
                 doy_before = np.zeros((band_h, band_w), dtype=np.float32)
-                for acq in before_cands:
+                for acq in strict_b:
                     p = get_band_path_for_acq(acq['b02_path'], band)
                     arr_i = _read_s2_band_harmonized(p, band_w, band_h)
                     if arr_i is not None:
                         clear_m = _load_scl_mask(acq['b02_path'], band_w, band_h, relaxed=False)
-                        valid = (arr_i > 0) & (clear_m if clear_m is not None else True)
+                        if clear_m is None:
+                            continue
+                        valid = (arr_i > 0) & clear_m
                         mask_fill = (arr_before == 0) & valid
                         arr_before[mask_fill] = arr_i[mask_fill]
                         doy_before[mask_fill] = acq['doy']
                         if np.all(arr_before > 0):
                             break
 
-                # Fallback before target_doy if persistent clouds (using relaxed SCL mask excluding opaque clouds 8, 9)
-                arr_before_fb = np.zeros((band_h, band_w), dtype=np.float32)
-                doy_before_fb = np.zeros((band_h, band_w), dtype=np.float32)
-                arr_before_fb[:] = arr_before
-                doy_before_fb[:] = doy_before
+                # Fallback before target_doy if persistent clouds or gap > 45d
+                arr_before_fb = arr_before.copy()
+                doy_before_fb = doy_before.copy()
                 if not np.all(arr_before > 0):
                     for acq in before_cands:
                         p = get_band_path_for_acq(acq['b02_path'], band)
                         arr_i = _read_s2_band_harmonized(p, band_w, band_h)
                         if arr_i is not None:
                             rel_m = _load_scl_mask(acq['b02_path'], band_w, band_h, relaxed=True)
-                            valid = (arr_i > 0) & (rel_m if rel_m is not None else True)
+                            valid = (arr_i > 0) & (rel_m if rel_m is not None else False)
                             mask_fill = (arr_before_fb == 0) & valid
                             arr_before_fb[mask_fill] = arr_i[mask_fill]
                             doy_before_fb[mask_fill] = acq['doy']
                             if np.all(arr_before_fb > 0):
                                 break
 
-                # 2. Build seamless composite after target_doy with strict SCL filtering across all available dates
+                # 2. Build seamless composite after target_doy with strict SCL filtering + 45d gap guard
                 arr_after = np.zeros((band_h, band_w), dtype=np.float32)
                 doy_after = np.zeros((band_h, band_w), dtype=np.float32)
-                for acq in after_cands:
+                for acq in strict_a:
                     p = get_band_path_for_acq(acq['b02_path'], band)
                     arr_i = _read_s2_band_harmonized(p, band_w, band_h)
                     if arr_i is not None:
                         clear_m = _load_scl_mask(acq['b02_path'], band_w, band_h, relaxed=False)
-                        valid = (arr_i > 0) & (clear_m if clear_m is not None else True)
+                        if clear_m is None:
+                            continue
+                        valid = (arr_i > 0) & clear_m
                         mask_fill = (arr_after == 0) & valid
                         arr_after[mask_fill] = arr_i[mask_fill]
                         doy_after[mask_fill] = acq['doy']
                         if np.all(arr_after > 0):
                             break
 
-                # Fallback after target_doy if persistent clouds (using relaxed SCL mask excluding opaque clouds 8, 9)
-                arr_after_fb = np.zeros((band_h, band_w), dtype=np.float32)
-                doy_after_fb = np.zeros((band_h, band_w), dtype=np.float32)
-                arr_after_fb[:] = arr_after
-                doy_after_fb[:] = doy_after
+                # Fallback after target_doy if persistent clouds or gap > 45d
+                arr_after_fb = arr_after.copy()
+                doy_after_fb = doy_after.copy()
                 if not np.all(arr_after > 0):
                     for acq in after_cands:
                         p = get_band_path_for_acq(acq['b02_path'], band)
                         arr_i = _read_s2_band_harmonized(p, band_w, band_h)
                         if arr_i is not None:
                             rel_m = _load_scl_mask(acq['b02_path'], band_w, band_h, relaxed=True)
-                            valid = (arr_i > 0) & (rel_m if rel_m is not None else True)
+                            valid = (arr_i > 0) & (rel_m if rel_m is not None else False)
                             mask_fill = (arr_after_fb == 0) & valid
                             arr_after_fb[mask_fill] = arr_i[mask_fill]
                             doy_after_fb[mask_fill] = acq['doy']
                             if np.all(arr_after_fb > 0):
                                 break
 
-                # Interpolate clear pixels
+                # Interpolate clear pixels with per-pixel temporal proximity orbit weighting
                 interp_clear = np.zeros((band_h, band_w), dtype=np.float32)
                 both_c = (arr_before > 0) & (arr_after > 0)
                 only_bc = (arr_before > 0) & (arr_after == 0)
@@ -633,10 +684,15 @@ def generate_s2_time_series_for_tile(
                 interp_clear[only_ac] = arr_after[only_ac]
 
                 valid_clear = (interp_clear > 0)
-                accum_clear_num[valid_clear] += orb_w * interp_clear[valid_clear]
-                accum_clear_den[valid_clear] += orb_w
+                dist_c = np.minimum(
+                    np.where(arr_before > 0, np.abs(target_doy - doy_before), 9999.0),
+                    np.where(arr_after > 0, np.abs(doy_after - target_doy), 9999.0),
+                )
+                pix_w_c = 1.0 / (dist_c + 1.0)
+                accum_clear_num[valid_clear] += pix_w_c[valid_clear] * interp_clear[valid_clear]
+                accum_clear_den[valid_clear] += pix_w_c[valid_clear]
 
-                # Interpolate fallback pixels
+                # Interpolate fallback pixels with per-pixel temporal proximity weighting
                 interp_fb = np.zeros((band_h, band_w), dtype=np.float32)
                 both_fb = (arr_before_fb > 0) & (arr_after_fb > 0)
                 only_bfb = (arr_before_fb > 0) & (arr_after_fb == 0)
@@ -648,8 +704,13 @@ def generate_s2_time_series_for_tile(
                 interp_fb[only_afb] = arr_after_fb[only_afb]
 
                 valid_fb = (interp_fb > 0)
-                accum_fallback_num[valid_fb] += orb_w * interp_fb[valid_fb]
-                accum_fallback_den[valid_fb] += orb_w
+                dist_fb = np.minimum(
+                    np.where(arr_before_fb > 0, np.abs(target_doy - doy_before_fb), 9999.0),
+                    np.where(arr_after_fb > 0, np.abs(doy_after_fb - target_doy), 9999.0),
+                )
+                pix_w_fb = 1.0 / (dist_fb + 1.0)
+                accum_fallback_num[valid_fb] += pix_w_fb[valid_fb] * interp_fb[valid_fb]
+                accum_fallback_den[valid_fb] += pix_w_fb[valid_fb]
 
             # Combine multi-orbit clear observations, or fallback if all clouded
             final_interp = np.zeros((band_h, band_w), dtype=np.float32)
@@ -659,22 +720,25 @@ def generate_s2_time_series_for_tile(
             final_interp[has_clear] = accum_clear_num[has_clear] / accum_clear_den[has_clear]
             final_interp[has_fb] = accum_fallback_num[has_fb] / accum_fallback_den[has_fb]
 
-            # Global safety fallback for any remaining zero pixels
+            # Global safety fallback sorted strictly by temporal proximity to target_doy
             zero_mask = (final_interp == 0)
             if np.any(zero_mask):
-                for acq in acquisitions:
+                nearest_acqs = sorted(acquisitions, key=lambda a: (abs(a['doy'] - target_doy), a.get('cloud_pct', 100.0)))
+                for acq in nearest_acqs:
                     p = get_band_path_for_acq(acq['b02_path'], band)
                     arr_i = _read_s2_band_harmonized(p, band_w, band_h)
                     if arr_i is not None:
                         clear_m = _load_scl_mask(acq['b02_path'], band_w, band_h, relaxed=False)
-                        valid = (arr_i > 0) & (clear_m if clear_m is not None else True)
+                        if clear_m is None:
+                            continue
+                        valid = (arr_i > 0) & clear_m
                         fill_m = zero_mask & valid
                         final_interp[fill_m] = arr_i[fill_m]
                         zero_mask = (final_interp == 0)
                         if not np.any(zero_mask):
                             break
                 if np.any(zero_mask):
-                    for acq in acquisitions:
+                    for acq in nearest_acqs:
                         p = get_band_path_for_acq(acq['b02_path'], band)
                         arr_i = _read_s2_band_harmonized(p, band_w, band_h)
                         if arr_i is not None:
@@ -719,13 +783,15 @@ def generate_s2_time_series_for_tile(
         gc.collect()
 
     # Whittaker multi-temporal smoothing across the DOY sequence
-    whittaker_flag = result_synthetic_dir / ".whittaker_done"
+    whittaker_flag = result_synthetic_dir / f".whittaker_{year}.done"
     if enable_whittaker and len(doys) >= 4:
         if not overwrite and whittaker_flag.exists():
-            logging.info(f"Whittaker smoothing already completed for {clean_tile}. Skipping.")
+            logging.info(f"Whittaker smoothing already completed for {clean_tile} ({year}). Skipping.")
         else:
             try:
-                apply_whittaker_smoothing_to_tile(result_synthetic_dir, doys, bands=S2_SPECTRAL_BANDS, lmbda=whittaker_lambda)
+                apply_whittaker_smoothing_to_tile(
+                    result_synthetic_dir, doys, bands=S2_SPECTRAL_BANDS, lmbda=whittaker_lambda, year=year
+                )
                 try:
                     whittaker_flag.touch(exist_ok=True)
                 except Exception:
@@ -786,7 +852,11 @@ def run_time_series_for_dir(
     enable_whittaker: bool = DEFAULT_ENABLE_WHITTAKER,
     whittaker_lambda: float = DEFAULT_WHITTAKER_LAMBDA,
     target_geom_4326=None,
-    allowed_tiles: Optional[set] = None
+    allowed_tiles: Optional[set] = None,
+    start_date: Optional[datetime.date] = None,
+    end_date: Optional[datetime.date] = None,
+    target_year: Optional[int] = None,
+    processed_tiles_cache: Optional[set] = None,
 ):
     import threading
     if not s2_base.exists():
@@ -801,12 +871,17 @@ def run_time_series_for_dir(
         clean_name = d.name.replace('_tif', '').upper().lstrip('T')
         if allowed_tiles is not None and clean_name not in allowed_tiles:
             continue
+        if processed_tiles_cache is not None and d.resolve() in processed_tiles_cache:
+            continue
         if target_geom_4326 is not None and not _tile_dir_intersects_geom(d, target_geom_4326):
             continue
         tile_dirs.append(d)
 
-    if not tile_dirs:
+    if not tile_dirs and processed_tiles_cache is None:
         tile_dirs = all_tile_dirs
+
+    if not tile_dirs:
+        return
 
     total_tiles = len(tile_dirs)
     done_tiles = 0
@@ -823,8 +898,12 @@ def run_time_series_for_dir(
         clean_tile_name = t_dir.name.replace('_tif', '')
         res = generate_s2_time_series_for_tile(
             clean_tile_name, t_dir, s2_base / clean_tile_name / "_synthetic_s2",
-            doys, overwrite=overwrite, enable_whittaker=enable_whittaker, whittaker_lambda=whittaker_lambda
+            doys, overwrite=overwrite, enable_whittaker=enable_whittaker, whittaker_lambda=whittaker_lambda,
+            start_date=start_date, end_date=end_date, target_year=target_year,
         )
+        if processed_tiles_cache is not None:
+            with lock:
+                processed_tiles_cache.add(t_dir.resolve())
         with lock:
             done_tiles += 1
             pct = (done_tiles / total_tiles) * 100.0
@@ -841,7 +920,11 @@ def run_time_series_for_track(
     max_workers: int = 8,
     overwrite: bool = False,
     enable_whittaker: bool = DEFAULT_ENABLE_WHITTAKER,
-    whittaker_lambda: float = DEFAULT_WHITTAKER_LAMBDA
+    whittaker_lambda: float = DEFAULT_WHITTAKER_LAMBDA,
+    start_date: Optional[datetime.date] = None,
+    end_date: Optional[datetime.date] = None,
+    target_year: Optional[int] = None,
+    processed_tiles_cache: Optional[set] = None,
 ):
     norm_track = track.replace('\\', '/')
     country_part = norm_track.split('/')[0].upper()
@@ -877,7 +960,9 @@ def run_time_series_for_track(
 
     run_time_series_for_dir(
         s2_base, doys, max_workers, overwrite, enable_whittaker, whittaker_lambda,
-        target_geom_4326=target_geom, allowed_tiles=allowed_tiles
+        target_geom_4326=target_geom, allowed_tiles=allowed_tiles,
+        start_date=start_date, end_date=end_date, target_year=target_year,
+        processed_tiles_cache=processed_tiles_cache,
     )
 
 
@@ -889,10 +974,16 @@ def run_time_series(
     max_workers: int = 4,
     overwrite: bool = False,
     enable_whittaker: bool = DEFAULT_ENABLE_WHITTAKER,
-    whittaker_lambda: float = DEFAULT_WHITTAKER_LAMBDA
+    whittaker_lambda: float = DEFAULT_WHITTAKER_LAMBDA,
+    start_date: Optional[datetime.date] = None,
+    end_date: Optional[datetime.date] = None,
+    target_year: Optional[int] = None,
 ):
     if track:
-        run_time_series_for_track(track, doys, max_workers, overwrite, enable_whittaker, whittaker_lambda)
+        run_time_series_for_track(
+            track, doys, max_workers, overwrite, enable_whittaker, whittaker_lambda,
+            start_date=start_date, end_date=end_date, target_year=target_year
+        )
     elif country:
         country_code = country.upper()
         if doys is None or doys == DEFAULT_DOYS:
@@ -900,7 +991,10 @@ def run_time_series(
             logging.info(f"Auto-selected regional DOY phenological profile for {country_code}: {doys}")
 
         if orbit is not None:
-            run_time_series_for_track(f"{country_code}/orbit_{orbit}", doys, max_workers, overwrite, enable_whittaker, whittaker_lambda)
+            run_time_series_for_track(
+                f"{country_code}/orbit_{orbit}", doys, max_workers, overwrite, enable_whittaker, whittaker_lambda,
+                start_date=start_date, end_date=end_date, target_year=target_year
+            )
             return
 
         country_dir = BASE_DIR / country_code
@@ -912,12 +1006,20 @@ def run_time_series(
             orbits = COUNTRY_ORBITS.get(country_code, [])
 
         if orbits:
-            logging.info(f"Generating synthetic time-series for country {country_code} across orbits {orbits}...")
+            logging.info(f"Generating synthetic time-series for country {country_code} across orbits {orbits} (deduplicating shared tiles)...")
+            processed_tiles_cache: set = set()
             for o in orbits:
-                run_time_series_for_track(f"{country_code}/orbit_{o}", doys, max_workers, overwrite, enable_whittaker, whittaker_lambda)
+                run_time_series_for_track(
+                    f"{country_code}/orbit_{o}", doys, max_workers, overwrite, enable_whittaker, whittaker_lambda,
+                    start_date=start_date, end_date=end_date, target_year=target_year,
+                    processed_tiles_cache=processed_tiles_cache,
+                )
         else:
             shared_s2 = BASE_DIR / country_code / "S2"
-            run_time_series_for_dir(shared_s2, doys, max_workers, overwrite, enable_whittaker, whittaker_lambda)
+            run_time_series_for_dir(
+                shared_s2, doys, max_workers, overwrite, enable_whittaker, whittaker_lambda,
+                start_date=start_date, end_date=end_date, target_year=target_year
+            )
 
 
 def main():
@@ -928,12 +1030,17 @@ def main():
     parser.add_argument('--doys', nargs='+', type=int, default=None, help="DOY targets (default: auto-detected regional profile)")
     parser.add_argument('--threads', type=int, default=4, help="Worker threads (default: 4)")
     parser.add_argument('--overwrite', action='store_true', help="Force re-generation of existing synthetic series")
+    parser.add_argument('-s', '--start_date', default=None, help="Optional filter start date (YYYY-MM-DD)")
+    parser.add_argument('-e', '--end_date', default=None, help="Optional filter end date (YYYY-MM-DD)")
+    parser.add_argument('--year', type=int, default=None, help="Target harvest year (e.g. 2026)")
     parser.add_argument('--enable_whittaker', dest='whittaker', action='store_true', help=f"Enable Whittaker smoothing (default: {DEFAULT_ENABLE_WHITTAKER})")
     parser.add_argument('--no_whittaker', dest='whittaker', action='store_false', help="Disable Whittaker smoothing")
     parser.set_defaults(whittaker=DEFAULT_ENABLE_WHITTAKER)
     parser.add_argument('--whittaker_lambda', type=float, default=DEFAULT_WHITTAKER_LAMBDA, help=f"Smoothing penalty lambda for Whittaker (default: {DEFAULT_WHITTAKER_LAMBDA})")
 
     args = parser.parse_args()
+    s_dt = datetime.datetime.strptime(args.start_date, "%Y-%m-%d").date() if args.start_date else None
+    e_dt = datetime.datetime.strptime(args.end_date, "%Y-%m-%d").date() if args.end_date else None
 
     run_time_series(
         country=args.country,
@@ -943,7 +1050,10 @@ def main():
         max_workers=args.threads,
         overwrite=args.overwrite,
         enable_whittaker=args.whittaker,
-        whittaker_lambda=args.whittaker_lambda
+        whittaker_lambda=args.whittaker_lambda,
+        start_date=s_dt,
+        end_date=e_dt,
+        target_year=args.year,
     )
 
 

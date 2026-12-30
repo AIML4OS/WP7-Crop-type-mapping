@@ -8,7 +8,7 @@ REM 2. SNAP AuxData Directory
 set SNAP_AUXDATA_PATH=C:/Users/Administrator/.snap/auxdata
 
 REM 3. Workspace Working Directory
-set AIML_WORKING_DIR=D:/AIML_CropMapper_Cloud/workingDir
+set AIML_WORKING_DIR=D:/AIML_CropMapper_Cloud/workingDirs
 
 REM 4. Auxiliary Files Directory
 set AIML_AUX_DIR=D:/AIML_CropMapper_Cloud/auxiliary_files

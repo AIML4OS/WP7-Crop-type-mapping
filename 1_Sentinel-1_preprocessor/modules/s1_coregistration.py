@@ -437,14 +437,14 @@ def run_full_processing(selected_tracks, overwrite=False):
         logging.info(f"Finished {track}")
 
 
-def process_track(track: str, overwrite: bool = False, engine: str = "python"):
+def process_track(track: str, overwrite: bool = False, engine: str = "python", target_epsg: int = 3857):
     """Programmatic API for single track coregistration."""
     track_clean = track.replace("\\", "/")
     parts = [p for p in track_clean.split("/") if p]
     if len(parts) >= 2 and parts[-1].startswith("orbit_"):
         country = parts[-2].upper()
         orbit = int(parts[-1].replace("orbit_", ""))
-        process_orbit_coregistration(country=country, orbit=orbit, overwrite=overwrite, engine=engine)
+        process_orbit_coregistration(country=country, orbit=orbit, overwrite=overwrite, engine=engine, target_epsg=target_epsg)
     else:
         run_full_processing([track], overwrite=overwrite)
 
@@ -454,6 +454,7 @@ def process_orbit_coregistration(
     orbit: int,
     overwrite: bool = False,
     engine: str = "python",
+    target_epsg: int = 3857,
 ):
     """Programmatic API for orbit coregistration supporting both Pure Python and SNAP."""
     c = country.upper()
@@ -478,6 +479,7 @@ def process_orbit_coregistration(
             orbit=orbit,
             work_dir=pathlib.Path(WORKING_DIR),
             overwrite=overwrite,
+            target_epsg=target_epsg,
         )
     else:
         return run_full_processing([track], overwrite=overwrite)

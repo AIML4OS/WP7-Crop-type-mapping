@@ -58,9 +58,11 @@ from typing import Optional, List, Dict
 # Ensure local and modules imports work cleanly
 script_dir = Path(__file__).resolve().parent
 modules_dir = script_dir / "modules"
-for p in [script_dir, modules_dir]:
+repo_root = script_dir.parent
+for p in [repo_root, script_dir, modules_dir]:
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
+from common.europe_config import COUNTRY_ORBITS
 
 # Configure logging
 logging.basicConfig(
@@ -97,46 +99,7 @@ AUX_DIR = Path(
     )
 )
 
-COUNTRY_ORBITS = {
-    'AL': [80, 153],
-    'AT': [22, 95, 124, 168],
-    'BE': [37, 110],
-    'BG': [7, 36, 80, 109],
-    'CH': [15, 88],
-    'CY': [94, 167],
-    'CZ': [22, 95, 124],
-    'DE': [66, 95, 139, 168],
-    'DK': [139, 168],
-    'EE': [51, 80],
-    'EL': [7, 36, 80, 109],
-    'ES': [1, 30, 59, 74, 103, 132, 147],
-    'FI': [7, 95, 124, 153],
-    'FR': [30, 59, 88, 103, 132, 161],
-    'GR': [7, 36, 80, 109],
-    'HR': [22, 51, 124],
-    'HU': [51, 124, 153],
-    'IE': [1, 74],
-    'IS': [9, 16, 111, 118, 155],
-    'IT': [15, 44, 88, 117, 146],
-    'LI': [66],
-    'LT': [58, 131],
-    'LU': [37],
-    'LV': [7, 51, 80],
-    'ME': [153],
-    'MK': [80],
-    'MT': [124],
-    'NL': [37, 110],
-    'NO': [8, 37, 66, 124, 153, 168],
-    'PL': [29, 73, 102, 131, 175],
-    'PT': [52, 125],
-    'RO': [29, 58, 102, 131],
-    'RS': [102, 175],
-    'SE': [22, 66, 168],
-    'SI': [22, 124],
-    'SK': [51, 124, 153],
-    'TR': [21, 36, 50, 65, 94, 123, 138, 152, 167],
-    'UK': [23, 52, 81, 154],
-}
+# Canonical European greedy orbits sourced from common/europe_config.py
 
 
 def safe_exists(p) -> bool:
@@ -250,7 +213,10 @@ class Sentinel1Pipeline:
         filter_window: int = 7,
         threads: int = 4,
         overwrite: bool = False,
-        cleanup: bool = False
+        cleanup: bool = False,
+        target_epsg: int = 3857,
+        s1_dtype: str = "float32",
+        apply_gamma0_norm: bool = False,
     ):
         self.country = country.upper()
         self.orbit = orbit
@@ -260,6 +226,9 @@ class Sentinel1Pipeline:
         self.threads = threads
         self.overwrite = overwrite
         self.cleanup = cleanup
+        self.target_epsg = int(target_epsg)
+        self.s1_dtype = str(s1_dtype).lower()
+        self.apply_gamma0_norm = bool(apply_gamma0_norm)
         self.source = detect_s1_source() if source == "auto" else source.lower()
         self.engine = engine.lower()
         self.filter_window = filter_window
@@ -309,12 +278,20 @@ class Sentinel1Pipeline:
             track_dir = BASE_DIR / self.country / f"orbit_{orb}"
             wrapped_dir = track_dir / "wrapped"
             final_proc_dir = track_dir / "S1_final_preprocessing"
+            input_stacks_dir = track_dir / "1_input_stacks"
             has_wrapped = wrapped_dir.exists() and (
                 any(wrapped_dir.glob('*.dim')) or (wrapped_dir / "python_stack_manifest.json").exists()
             )
-            has_final = final_proc_dir.exists() and any(final_proc_dir.glob('*.dim'))
+            has_final = final_proc_dir.exists() and (
+                any(final_proc_dir.glob('*.dim'))
+                or any(final_proc_dir.glob('*_VH.data'))
+                or any(final_proc_dir.glob('*_VV.data'))
+            )
+            has_final_stack = input_stacks_dir.exists() and any(
+                f.stat().st_size > 1024 * 1024 for f in input_stacks_dir.glob("*_VH_VV.tif")
+            )
 
-            if (has_wrapped or has_final) and not self.overwrite:
+            if (has_wrapped or has_final or has_final_stack) and not self.overwrite:
                 logging.info(
                     f"[{self.country}/orbit_{orb}] Coregistered stack or final processed products already exist. "
                     f"Skipping Stage 1 Calibration."
@@ -338,6 +315,8 @@ class Sentinel1Pipeline:
                     max_workers=self.threads,
                     engine=self.engine,
                     overwrite=self.overwrite,
+                    target_epsg=self.target_epsg,
+                    apply_gamma0_norm=self.apply_gamma0_norm,
                 )
             elif self.source == "creodias":
                 calib_mod = importlib.import_module("s1_calibration_creodias")
@@ -350,6 +329,8 @@ class Sentinel1Pipeline:
                     max_workers=self.threads,
                     engine=self.engine,
                     overwrite=self.overwrite,
+                    target_epsg=self.target_epsg,
+                    apply_gamma0_norm=self.apply_gamma0_norm,
                 )
             else:
                 calib_cdse_mod = importlib.import_module("s1_calibration_cdse")
@@ -362,6 +343,8 @@ class Sentinel1Pipeline:
                     max_workers=self.threads,
                     engine=self.engine,
                     overwrite=self.overwrite,
+                    target_epsg=self.target_epsg,
+                    apply_gamma0_norm=self.apply_gamma0_norm,
                 )
 
     def stage_2_coregistration(self):
@@ -388,6 +371,7 @@ class Sentinel1Pipeline:
                 orbit=orb,
                 overwrite=self.overwrite,
                 engine=self.engine,
+                target_epsg=self.target_epsg,
             )
 
     def stage_3_stack_clip(self):
@@ -405,12 +389,18 @@ class Sentinel1Pipeline:
         for orb in orbits_to_run:
             track_dir = BASE_DIR / self.country / f"orbit_{orb}"
             wrapped_dir = track_dir / "wrapped"
+            final_proc_dir = track_dir / "S1_final_preprocessing"
             has_wrapped = safe_is_dir(wrapped_dir) and (
                 any(wrapped_dir.glob('*.dim')) or (wrapped_dir / "python_stack_manifest.json").exists()
             )
-            if not has_wrapped:
+            has_final = safe_is_dir(final_proc_dir) and (
+                any(final_proc_dir.glob('*.dim'))
+                or any(final_proc_dir.glob('*_VH.data'))
+                or any(final_proc_dir.glob('*_VV.data'))
+            )
+            if not (has_wrapped or has_final):
                 logging.warning(
-                    f"[{self.country}/orbit_{orb}] No coregistered stack outputs found in {wrapped_dir}. "
+                    f"[{self.country}/orbit_{orb}] No coregistered stack outputs found in {wrapped_dir} or {final_proc_dir}. "
                     f"Skipping Stage 3 Despeckling & Stacking for this orbit."
                 )
                 continue
@@ -421,6 +411,9 @@ class Sentinel1Pipeline:
                 engine=self.engine,
                 filter_window=self.filter_window,
                 cleanup=self.cleanup,
+                target_epsg=self.target_epsg,
+                storage_dtype=self.s1_dtype,
+                apply_gamma0_norm=self.apply_gamma0_norm,
             )
 
     def run_all(self):
@@ -620,6 +613,9 @@ Examples:
     parser.add_argument('--threads', type=int, default=4, help="Worker threads for parallel processing (default: 4)")
     parser.add_argument('--overwrite', action='store_true', help="Force re-processing of intermediate/final products")
     parser.add_argument('--cleanup', action='store_true', help="Remove intermediate slice_assembly and wrapped directories after successful Stage 3 BigTIFF creation")
+    parser.add_argument('--target_epsg', type=int, default=3857, choices=[3857, 3035], help="Output CRS EPSG code: 3857 (default Web Mercator) or 3035 (ETRS89-LAEA Europe)")
+    parser.add_argument('--s1_dtype', default='float32', choices=['float32', 'int16'], help="Output raster storage dtype: 'float32' (default DEFLATE) or 'int16' (scaled 0.01 dB ZSTD INTERLEAVE=BAND)")
+    parser.add_argument('--apply_gamma0_norm', action='store_true', help="Apply flat-ellipsoid cos(37.5)/cos(inc) gamma0 normalization (default: False for ESA SNAP Sigma0 parity)")
 
     args = parser.parse_args()
 
@@ -657,7 +653,10 @@ Examples:
         filter_window=args.filter_window,
         threads=args.threads,
         overwrite=args.overwrite,
-        cleanup=args.cleanup
+        cleanup=args.cleanup,
+        target_epsg=args.target_epsg,
+        s1_dtype=args.s1_dtype,
+        apply_gamma0_norm=args.apply_gamma0_norm,
     )
 
     if args.stage is None:

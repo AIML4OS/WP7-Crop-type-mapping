@@ -35,6 +35,10 @@ from osgeo import gdal, ogr, osr
 
 # ================= CONFIGURATION =================
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+from common.europe_config import COUNTRY_ORBITS
+
 BASE_DIR = Path(os.environ.get("AIML_WORKING_DIR", str(_PROJECT_ROOT / "workingDirs")))
 AUX_DIR = Path(os.environ.get("AIML_AUX_DIR", str(_PROJECT_ROOT / "auxiliary_files")))
 SHAPEFILES_DIR = AUX_DIR / "shapefiles_nuts"
@@ -71,46 +75,18 @@ except Exception:
 S2_BANDS_20M = ['B02', 'B03', 'B04', 'B05', 'B06', 'B07', 'B8A', 'B11', 'B12', 'SCL']
 _RETRYABLE_HTTP_STATUS = {429, 500, 502, 503, 504}
 
-COUNTRY_ORBITS = {
-    'AL': [80, 153],  # DESCENDING (100.0%) - 2 orbits
-    'AT': [22, 95, 124, 168],  # DESCENDING (100.0%) - 4 orbits
-    'BE': [37, 110],  # DESCENDING (100.0%) - 2 orbits
-    'BG': [7, 36, 80, 109],  # DESCENDING (100.0%) - 4 orbits
-    'CH': [15, 88],  # ASCENDING (100.0%) - 2 orbits
-    'CY': [94, 167],  # DESCENDING (100.0%) - 2 orbits
-    'CZ': [22, 95, 124],  # DESCENDING (100.0%) - 3 orbits
-    'DE': [66, 95, 139, 168],  # DESCENDING (100.0%) - 4 orbits
-    'DK': [139, 168],  # DESCENDING (100.0%) - 2 orbits
-    'EE': [51, 80],  # DESCENDING (100.0%) - 2 orbits
-    'EL': [7, 36, 80, 109],  # DESCENDING (99.91%) - 4 orbits
-    'ES': [1, 30, 59, 74, 103, 132, 147],  # ASCENDING (100.0%) - 7 orbits (Mainland + Balearics)
-    'FI': [7, 95, 124, 153],  # DESCENDING (100.0%) - 4 orbits
-    'FR': [30, 59, 88, 103, 132, 161],  # ASCENDING (100.0%) - 6 orbits
-    'GR': [7, 36, 80, 109],  # DESCENDING (99.91%) - 4 orbits
-    'HR': [22, 51, 124],  # DESCENDING (100.0%) - 3 orbits
-    'HU': [51, 124, 153],  # DESCENDING (100.0%) - 3 orbits
-    'IE': [1, 74],  # ASCENDING (100.0%) - 2 orbits
-    'IS': [9, 16, 111, 118, 155],  # DESCENDING+ASCENDING (100.0%) - 5 orbits
-    'IT': [15, 44, 88, 117, 146],  # ASCENDING (100.0%) - 5 orbits
-    'LI': [66],  # DESCENDING (100.0%) - 1 orbits
-    'LT': [58, 131],  # ASCENDING (99.95%) - 2 orbits
-    'LU': [37],  # DESCENDING (100.0%) - 1 orbits
-    'LV': [7, 51, 80],  # DESCENDING (100.0%) - 3 orbits
-    'ME': [153],  # DESCENDING (100.0%) - 1 orbits
-    'MK': [80],  # DESCENDING (100.0%) - 1 orbits
-    'MT': [124],  # DESCENDING (100.0%) - 1 orbits
-    'NL': [37, 110],  # DESCENDING (100.0%) - 2 orbits
-    'NO': [8, 37, 66, 124, 153, 168],  # DESCENDING (100.0%) - 6 orbits (Mainland Norway)
-    'PL': [29, 73, 102, 131, 175],  # ASCENDING (100.0%) - 5 orbits
-    'PT': [52, 125],  # DESCENDING (100.0%) - 2 orbits
-    'RO': [29, 58, 102, 131],  # ASCENDING (100.0%) - 4 orbits
-    'RS': [102, 175],  # ASCENDING (100.0%) - 2 orbits
-    'SE': [22, 66, 168],  # DESCENDING (100.0%) - 3 orbits
-    'SI': [22, 124],  # DESCENDING (100.0%) - 2 orbits
-    'SK': [51, 124, 153],  # DESCENDING (100.0%) - 3 orbits
-    'TR': [21, 36, 50, 65, 94, 123, 138, 152, 167],  # DESCENDING (99.96%) - 9 orbits
-    'UK': [23, 52, 81, 154],  # DESCENDING (100.0%) - 4 orbits
-}
+# COUNTRY_ORBITS imported from common.europe_config
+
+
+def _is_product_conversion_complete(dest_prod_tif_dir: Path, stem_name: str) -> bool:
+    """Verify all expected bands including SCL exist and are non-empty (>1024 bytes)."""
+    if not dest_prod_tif_dir.exists():
+        return False
+    return all(
+        (dest_prod_tif_dir / f"{stem_name}_{band}_20m.tif").exists()
+        and (dest_prod_tif_dir / f"{stem_name}_{band}_20m.tif").stat().st_size > 1024
+        for band in S2_BANDS_20M
+    )
 
 COUNTRY_MGRS_TILES = {
     'NL': [
@@ -409,7 +385,16 @@ def download_single_product(product: Dict, output_dir: Path, username: str, pass
             if resp.status_code in [301, 302, 303, 307, 308]:
                 redirect_url = resp.headers.get("Location")
                 if redirect_url:
+                    resp.close()
                     resp = requests.get(redirect_url, headers=headers, stream=True, timeout=(20, 120))
+                    if resp.status_code == 401:
+                        resp.close()
+                        with _token_lock:
+                            _cached_token = None
+                            _token_fetch_time = 0
+                        token = CDSETokenManager.get_token(username, password)
+                        headers = {'Authorization': f'Bearer {token}'}
+                        resp = requests.get(redirect_url, headers=headers, stream=True, timeout=(20, 120))
 
             status_code = getattr(resp, "status_code", None)
             if isinstance(status_code, int) and status_code in _RETRYABLE_HTTP_STATUS:
@@ -558,7 +543,7 @@ def convert_safe_to_geotiff(safe_dir: Path, output_dest_dir: Path) -> bool:
                         drv = gdal.GetDriverByName('GTiff')
                         out_ds = drv.Create(
                             str(band_dst_tif), ds.RasterXSize, ds.RasterYSize, 1, gdal.GDT_UInt16,
-                            options=['COMPRESS=LZW', 'TILED=YES', 'BIGTIFF=IF_SAFER', 'NUM_THREADS=ALL_CPUS']
+                            options=['COMPRESS=LZW', 'TILED=YES', 'BIGTIFF=IF_SAFER', 'NUM_THREADS=2']
                         )
                         out_ds.SetGeoTransform(ds.GetGeoTransform())
                         out_ds.SetProjection(ds.GetProjection())
@@ -569,7 +554,7 @@ def convert_safe_to_geotiff(safe_dir: Path, output_dest_dir: Path) -> bool:
                         out_ds = None
                     ds = None
                 else:
-                    options = gdal.TranslateOptions(creationOptions=['COMPRESS=LZW', 'TILED=YES', 'BIGTIFF=IF_SAFER', 'NUM_THREADS=ALL_CPUS'])
+                    options = gdal.TranslateOptions(creationOptions=['COMPRESS=LZW', 'TILED=YES', 'BIGTIFF=IF_SAFER', 'NUM_THREADS=2'])
                     out_ds = gdal.Translate(str(band_dst_tif), ds, options=options)
                     if out_ds is not None and band != 'SCL':
                         out_ds.SetMetadataItem("BOA_OFFSET_CORRECTED", "1")
@@ -633,8 +618,7 @@ def _download_and_convert_products(
             else:
                 logging.error(f"Failed converting SAFE to GeoTIFF: {unzipped_safe.name}")
 
-        check_b02 = dest_prod_tif_dir / f"{stem_name}_B02_20m.tif"
-        product_ok = check_b02.exists() and check_b02.stat().st_size > 1024
+        product_ok = _is_product_conversion_complete(dest_prod_tif_dir, stem_name)
 
         with prod_lock:
             proc_count += 1
@@ -767,14 +751,12 @@ def process_orbit_cdse_s2(
         tile_upper = prod['tile'].upper()
         stem_name = prod['title'][:-5] if prod['title'].endswith('.SAFE') else prod['title']
         dest_prod_tif_dir = dest_track_s2 / f"{tile_upper}_tif" / stem_name
-        check_b02 = dest_prod_tif_dir / f"{stem_name}_B02_20m.tif"
-        if not (check_b02.exists() and check_b02.stat().st_size > 1024):
-            # Also check fallback shared directory
-            shared_check = BASE_DIR / country_code / "S2" / f"{tile_upper}_tif" / stem_name / f"{stem_name}_B02_20m.tif"
-            if not (shared_check.exists() and shared_check.stat().st_size > 1024):
-                prods_to_process.append(prod)
-            else:
-                already_converted_count += 1
+        shared_tif_dir = BASE_DIR / country_code / "S2" / f"{tile_upper}_tif" / stem_name
+        if not (
+            _is_product_conversion_complete(dest_prod_tif_dir, stem_name)
+            or _is_product_conversion_complete(shared_tif_dir, stem_name)
+        ):
+            prods_to_process.append(prod)
         else:
             already_converted_count += 1
 
@@ -918,8 +900,7 @@ def process_country_cdse_s2(
         tile_upper = prod['tile'].upper()
         stem_name = prod['title'][:-5] if prod['title'].endswith('.SAFE') else prod['title']
         dest_prod_tif_dir = dest_country_s2 / f"{tile_upper}_tif" / stem_name
-        check_b02 = dest_prod_tif_dir / f"{stem_name}_B02_20m.tif"
-        if not (check_b02.exists() and check_b02.stat().st_size > 1024):
+        if not _is_product_conversion_complete(dest_prod_tif_dir, stem_name):
             tasks.append(prod)
         else:
             already_converted_count += 1

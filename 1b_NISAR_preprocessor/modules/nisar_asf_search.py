@@ -23,6 +23,13 @@ import numpy as np
 from osgeo import gdal, ogr, osr
 
 try:
+    import h5py
+    HAS_H5PY = True
+except ImportError:
+    h5py = None
+    HAS_H5PY = False
+
+try:
     import asf_search as asf
     HAS_ASF = True
 except ImportError:
@@ -30,8 +37,8 @@ except ImportError:
     HAS_ASF = False
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-BASE_DIR = _PROJECT_ROOT / "workingDirs"
-AUX_DIR = _PROJECT_ROOT / "auxiliary_files"
+BASE_DIR = Path(os.environ.get("AIML_WORKING_DIR", str(_PROJECT_ROOT / "workingDirs")))
+AUX_DIR = Path(os.environ.get("AIML_AUX_DIR", str(_PROJECT_ROOT / "auxiliary_files")))
 
 
 def get_country_shapefile(country_code: str, aux_dir: Path = AUX_DIR) -> Optional[Path]:
@@ -858,11 +865,20 @@ class FindNisarASF:
         local_dir: Path,
         start_date: datetime.date,
         end_date: datetime.date,
-        product_type: str = "GCOV"
+        product_type: str = "GCOV",
+        aoi_wkt: Optional[str] = None,
+        flight_direction: Optional[str] = None,
     ) -> List[Dict]:
         """Scans local repository (e.g., `/eodata/NISAR`) for pre-staged NISAR `.h5` granules."""
         if not local_dir or not local_dir.exists():
             return []
+        aoi_geom = None
+        if aoi_wkt:
+            try:
+                aoi_geom = ogr.CreateGeometryFromWkt(aoi_wkt)
+            except Exception:
+                aoi_geom = None
+        dir_filter = flight_direction.upper() if (flight_direction and flight_direction.upper() not in ("ALL", "AUTO")) else None
         found = []
         for h5_file in sorted(local_dir.rglob(f"*{product_type}*.h5")):
             title = h5_file.stem
@@ -925,6 +941,7 @@ class FindNisarASF:
                                         pass
                                 srs_s = osr.SpatialReference()
                                 srs_s.ImportFromEPSG(epsg)
+                                srs_s.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
                                 srs_w = osr.SpatialReference()
                                 srs_w.ImportFromEPSG(4326)
                                 srs_w.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
@@ -940,6 +957,15 @@ class FindNisarASF:
                     pass
 
             f_dir = "ASCENDING" if ("_A_" in title or (len(parts) >= 7 and parts[6].upper() == "A")) else "DESCENDING"
+            if dir_filter and f_dir != dir_filter:
+                continue
+            if aoi_geom is not None and geom_dict is not None:
+                try:
+                    g_h5 = ogr.CreateGeometryFromJson(json.dumps(geom_dict))
+                    if g_h5 is not None and not g_h5.Intersects(aoi_geom):
+                        continue
+                except Exception:
+                    pass
             found.append({
                 "title": title,
                 "start_time": start_str,
@@ -973,7 +999,10 @@ class FindNisarASF:
         """
         src_mode = (source or "auto").lower()
         if src_mode in ("local", "auto") and local_dir and Path(local_dir).exists():
-            local_hits = self.search_local_h5(Path(local_dir), start_date, end_date, product_type)
+            local_hits = self.search_local_h5(
+                Path(local_dir), start_date, end_date, product_type,
+                aoi_wkt=geometry_wkt, flight_direction=flight_direction
+            )
             if local_hits or src_mode == "local":
                 return local_hits
         elif src_mode == "local":

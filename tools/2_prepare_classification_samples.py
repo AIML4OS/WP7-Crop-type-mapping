@@ -143,9 +143,9 @@ def _extract_nl_brp_fast_path(
                 logging.warning(f"  [{crop_name}]: 0 matching parcels found.")
                 continue
 
-            # Calculate area and filter micro-parcels
-            if gdf_crop.crs and gdf_crop.crs.is_geographic:
-                areas_m2 = gdf_crop.to_crs(epsg=3857).geometry.area
+            # Calculate true equal-area m^2 in EPSG:3035 and filter micro-parcels
+            if gdf_crop.crs is not None and gdf_crop.crs.to_epsg() != 3035:
+                areas_m2 = gdf_crop.to_crs(epsg=3035).geometry.area
             else:
                 areas_m2 = gdf_crop.geometry.area
 
@@ -450,10 +450,10 @@ def prepare_samples(
         gdf = gdf[gdf.geometry.is_valid & ~gdf.geometry.is_empty].copy()
         gdf = gdf[gdf[crop_col].notna() & (gdf[crop_col].astype(str).str.strip() != "")].copy()
 
-        # 2. Filter by minimum parcel area
+        # 2. Filter by minimum parcel area in equal-area EPSG:3035 (avoids Web Mercator latitude distortion)
         if min_area_ha > 0:
-            if gdf.crs and gdf.crs.is_geographic:
-                areas_m2 = gdf.to_crs(epsg=3857).geometry.area
+            if gdf.crs is not None and gdf.crs.to_epsg() != 3035:
+                areas_m2 = gdf.to_crs(epsg=3035).geometry.area
             else:
                 areas_m2 = gdf.geometry.area
             areas_ha = areas_m2 / 10000.0
@@ -490,12 +490,12 @@ def prepare_samples(
         balanced_gdf = gpd.GeoDataFrame(balanced_gdf, geometry='geometry', crs=gdf.crs)
         auto_priors = None
 
-    # 6. Generate interior point geometry with negative buffer to avoid boundary contamination
-    logging.info(f"Generating interior sampling points ({sampling_method}, negative buffer = {negative_buffer_m}m)...")
-    if balanced_gdf.crs and balanced_gdf.crs.to_epsg() == 3857:
+    # 6. Generate interior point geometry with true-meter negative buffer in equal-area EPSG:3035
+    logging.info(f"Generating interior sampling points ({sampling_method}, negative buffer = {negative_buffer_m}m in EPSG:3035)...")
+    if balanced_gdf.crs and balanced_gdf.crs.to_epsg() == 3035:
         metric_gdf = balanced_gdf
     else:
-        metric_gdf = balanced_gdf.to_crs(epsg=3857)
+        metric_gdf = balanced_gdf.to_crs(epsg=3035)
     if negative_buffer_m > 0:
         buffered_geoms = metric_gdf.geometry.buffer(-negative_buffer_m)
         collapsed = buffered_geoms.is_empty
@@ -514,7 +514,8 @@ def prepare_samples(
     else:
         point_geoms_metric = buffered_geoms.representative_point()
 
-    point_geoms = gpd.GeoSeries(point_geoms_metric, crs="EPSG:3857").to_crs(balanced_gdf.crs)
+    out_crs = target_crs if target_crs else (balanced_gdf.crs if balanced_gdf.crs else "EPSG:3857")
+    point_geoms = gpd.GeoSeries(point_geoms_metric, crs="EPSG:3035").to_crs(out_crs)
 
     # 7. Build integer crop_id mapping (ordered alphabetically)
     sorted_unique_crops = sorted(balanced_gdf['standard_crop'].unique().tolist())
@@ -524,11 +525,7 @@ def prepare_samples(
         'crop_id': balanced_gdf['standard_crop'].map(crop_to_id).astype(int),
         'crop_name': balanced_gdf['standard_crop'].astype(str),
         'geometry': point_geoms
-    }, crs=balanced_gdf.crs)
-
-    # 8. Reproject to target CRS
-    if target_crs and pts_gdf.crs != target_crs:
-        pts_gdf = pts_gdf.to_crs(target_crs)
+    }, crs=out_crs)
 
     # 9. Save shapefile, summary table, and priors.json
     pts_gdf.to_file(str(out_shp_path))

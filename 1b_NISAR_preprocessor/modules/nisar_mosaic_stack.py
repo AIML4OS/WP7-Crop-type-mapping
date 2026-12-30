@@ -93,8 +93,11 @@ class MosaicNISAR:
         arr: np.ndarray,
         is_power_band: bool = True,
         W: int = 380,
-        min_gain: float = 0.015
+        min_gain: float = 0.15,
+        apply_detaper: bool = False,
     ) -> Dict[str, np.ndarray]:
+        """Detect West/East range swath edges (and optionally de-taper if requested;
+        disabled by default since DownloadAndExtractGCOV already applies single-pass de-tapering)."""
         out = arr.copy()
         rows, cols = out.shape
         ref_w = 160
@@ -201,6 +204,10 @@ class MosaicNISAR:
                 g_sub[:, d] = np.interp(r_float, ctrl_rows_arr, ctrl_g_arr[:, d])
             g_sub = np.maximum.accumulate(g_sub, axis=1)
 
+            if not apply_detaper:
+                edges[side] = edge_x
+                continue
+
             d_w = np.arange(W, dtype=np.int32)[None, :]
             cols_idx = (er[:, None] + d_w) if side == "west" else (er[:, None] - d_w)
 
@@ -294,19 +301,7 @@ class MosaicNISAR:
                                 arr_r[r, x0_r:x1_r] * (gain_r + (1.0 - gain_r) * w_ramp), 0.0, max_val
                             )
 
-                bridge_margin = 64
-                for r in valid_rows:
-                    l_end = ex_east[r]
-                    r_start = ex_west[r]
-                    ov_r = l_end - r_start
-                    if -140 <= ov_r < bridge_margin:
-                        needed = (bridge_margin - ov_r) // 2 + 16
-                        src_l = arr_l[r, max(0, l_end - needed - 8): max(0, l_end - 8)][::-1]
-                        if len(src_l) > 0 and l_end + 1 + len(src_l) <= cols:
-                            arr_l[r, l_end + 1: l_end + 1 + len(src_l)] = src_l
-                        src_r = arr_r[r, min(cols, r_start + 8): min(cols, r_start + 8 + needed)][::-1]
-                        if len(src_r) > 0 and r_start - len(src_r) >= 0:
-                            arr_r[r, r_start - len(src_r): r_start] = src_r
+                # Empty inter-track gaps remain NoData (0.0) instead of mirroring interior fields.
 
     @staticmethod
     def _heal_along_track_slits(arr: np.ndarray, max_gap: int = 64) -> np.ndarray:
@@ -349,7 +344,9 @@ class MosaicNISAR:
     ) -> np.ndarray:
         healed_tracks = [self._heal_along_track_slits(arr, max_gap=64) for arr in track_arrs]
         track_data = [
-            self._detaper_and_find_range_edges(arr, is_power_band=is_power_band, W=380, min_gain=0.015)
+            self._detaper_and_find_range_edges(
+                arr, is_power_band=is_power_band, W=380, min_gain=0.15, apply_detaper=False
+            )
             for arr in healed_tracks
         ]
         self._harmonize_and_bridge_tracks(track_data, rows, cols, max_val=max_val)
@@ -485,9 +482,12 @@ class MosaicNISAR:
         aoi_mask_band = aoi_mask_ds.GetRasterBand(1) if aoi_mask_ds else None
 
         created_files = []
-        for out_band_name, candidate_patterns in self.BAND_SPECS:
-            is_power_band = out_band_name in ("HHHH_gamma0.tif", "HVHV_gamma0.tif")
-            max_val = 10.0 if is_power_band else (1.5 if out_band_name == "RVI_L.tif" else 50.0)
+        # Mosaic only primary linear backscatter power bands across tracks; derived RVI_L and ratio_HH_HV
+        # are computed directly from the finalized HHHH/HVHV mosaics to guarantee physical consistency.
+        power_band_specs = [bs for bs in self.BAND_SPECS if bs[0] in ("HHHH_gamma0.tif", "HVHV_gamma0.tif")]
+        for out_band_name, candidate_patterns in power_band_specs:
+            is_power_band = True
+            max_val = 10.0
 
             track_sources: Dict[str, List[str]] = {}
             all_sources = []
@@ -538,44 +538,53 @@ class MosaicNISAR:
                     str(output_file),
                     cols, rows, 1,
                     gdal.GDT_Float32,
-                    options=["COMPRESS=DEFLATE", "BIGTIFF=YES", "TILED=YES", "NUM_THREADS=ALL_CPUS"]
+                    options=["COMPRESS=DEFLATE", "TILED=YES", "BIGTIFF=YES", "NUM_THREADS=ALL_CPUS"]
                 )
                 out_ds.SetGeoTransform(gt)
                 out_ds.SetProjection(proj)
                 out_band = out_ds.GetRasterBand(1)
                 out_band.SetNoDataValue(0.0)
 
-                block_height = 4096
-                halo = 512
-                for y in range(0, rows, block_height):
-                    cur_rows = min(block_height, rows - y)
+                # 2D tiled blending with halo to bound peak RAM for country/Europe-wide grids
+                tile_size = 2048
+                halo = 256
+                for y in range(0, rows, tile_size):
+                    cur_rows = min(tile_size, rows - y)
                     y_read0 = max(0, y - halo)
                     y_read1 = min(rows, y + cur_rows + halo)
                     read_rows = y_read1 - y_read0
-                    core_start = y - y_read0
-                    core_end = core_start + cur_rows
+                    core_y0 = y - y_read0
+                    core_y1 = core_y0 + cur_rows
 
-                    track_arrs = []
-                    for t_ds in track_datasets:
-                        b_arr = t_ds.GetRasterBand(1).ReadAsArray(0, y_read0, cols, read_rows)
-                        if b_arr is None:
-                            b_arr = np.zeros((read_rows, cols), dtype=np.float32)
-                        else:
-                            b_arr = np.nan_to_num(b_arr, nan=0.0, posinf=0.0, neginf=0.0)
-                        track_arrs.append(b_arr)
+                    for x in range(0, cols, tile_size):
+                        cur_cols = min(tile_size, cols - x)
+                        x_read0 = max(0, x - halo)
+                        x_read1 = min(cols, x + cur_cols + halo)
+                        read_cols = x_read1 - x_read0
+                        core_x0 = x - x_read0
+                        core_x1 = core_x0 + cur_cols
 
-                    blended_ext = self._blend_block(
-                        track_arrs, read_rows, cols,
-                        is_power_band=is_power_band, max_val=max_val
-                    )
-                    blended_core = blended_ext[core_start:core_end, :]
+                        track_arrs = []
+                        for t_ds in track_datasets:
+                            b_arr = t_ds.GetRasterBand(1).ReadAsArray(x_read0, y_read0, read_cols, read_rows)
+                            if b_arr is None:
+                                b_arr = np.zeros((read_rows, read_cols), dtype=np.float32)
+                            else:
+                                b_arr = np.nan_to_num(b_arr, nan=0.0, posinf=0.0, neginf=0.0)
+                            track_arrs.append(b_arr)
 
-                    if aoi_mask_band is not None:
-                        b_mask = aoi_mask_band.ReadAsArray(0, y, cols, cur_rows)
-                        if b_mask is not None:
-                            blended_core[b_mask == 0] = 0.0
+                        blended_ext = self._blend_block(
+                            track_arrs, read_rows, read_cols,
+                            is_power_band=is_power_band, max_val=max_val
+                        )
+                        blended_core = blended_ext[core_y0:core_y1, core_x0:core_x1]
 
-                    out_band.WriteArray(blended_core, 0, y)
+                        if aoi_mask_band is not None:
+                            b_mask = aoi_mask_band.ReadAsArray(x, y, cur_cols, cur_rows)
+                            if b_mask is not None:
+                                blended_core[b_mask == 0] = 0.0
+
+                        out_band.WriteArray(blended_core, x, y)
 
                 out_band.FlushCache()
                 out_band = None
@@ -603,14 +612,53 @@ class MosaicNISAR:
                 if output_file.exists():
                     created_files.append(output_file)
             finally:
-                for ds in track_datasets:
-                    ds = None
+                for idx in range(len(track_datasets)):
+                    track_datasets[idx] = None
+                track_datasets.clear()
                 for vrt_p in temp_vrts:
                     try:
                         if vrt_p.exists():
                             vrt_p.unlink()
                     except Exception:
                         pass
+
+        # Compute RVI_L and ratio_HH_HV directly from the finalized HHHH and HVHV mosaics
+        hh_mosaic_p = self.output_mosaic_dir / "HHHH_gamma0.tif"
+        hv_mosaic_p = self.output_mosaic_dir / "HVHV_gamma0.tif"
+        if hh_mosaic_p.exists() and hv_mosaic_p.exists():
+            rvi_p = self.output_mosaic_dir / "RVI_L.tif"
+            ratio_p = self.output_mosaic_dir / "ratio_HH_HV.tif"
+            ds_hh_m = gdal.Open(str(hh_mosaic_p), gdal.GA_ReadOnly)
+            ds_hv_m = gdal.Open(str(hv_mosaic_p), gdal.GA_ReadOnly)
+            drv = gdal.GetDriverByName("GTiff")
+            ds_rvi = drv.Create(str(rvi_p), cols, rows, 1, gdal.GDT_Float32, options=["COMPRESS=DEFLATE", "TILED=YES", "BIGTIFF=YES", "NUM_THREADS=ALL_CPUS"])
+            ds_ratio = drv.Create(str(ratio_p), cols, rows, 1, gdal.GDT_Float32, options=["COMPRESS=DEFLATE", "TILED=YES", "BIGTIFF=YES", "NUM_THREADS=ALL_CPUS"])
+            for ods in (ds_rvi, ds_ratio):
+                ods.SetGeoTransform(gt)
+                ods.SetProjection(proj)
+                ods.GetRasterBand(1).SetNoDataValue(0.0)
+            tile_sz = 2048
+            for y in range(0, rows, tile_sz):
+                cur_rows = min(tile_sz, rows - y)
+                for x in range(0, cols, tile_sz):
+                    cur_cols = min(tile_sz, cols - x)
+                    hh_b = ds_hh_m.GetRasterBand(1).ReadAsArray(x, y, cur_cols, cur_rows).astype(np.float32)
+                    hv_b = ds_hv_m.GetRasterBand(1).ReadAsArray(x, y, cur_cols, cur_rows).astype(np.float32)
+                    valid_sum = (hh_b + hv_b) > 1e-6
+                    rvi_b = np.zeros_like(hh_b, dtype=np.float32)
+                    rvi_b[valid_sum] = np.clip((4.0 * hv_b[valid_sum]) / (hh_b[valid_sum] + hv_b[valid_sum]), 0.0, 1.5)
+                    valid_hv = hv_b > 1e-6
+                    ratio_b = np.zeros_like(hh_b, dtype=np.float32)
+                    ratio_b[valid_hv] = np.clip(hh_b[valid_hv] / hv_b[valid_hv], 0.0, 50.0)
+                    ds_rvi.GetRasterBand(1).WriteArray(rvi_b, x, y)
+                    ds_ratio.GetRasterBand(1).WriteArray(ratio_b, x, y)
+            ds_rvi.FlushCache()
+            ds_ratio.FlushCache()
+            ds_rvi = None
+            ds_ratio = None
+            ds_hh_m = None
+            ds_hv_m = None
+            created_files.extend([rvi_p, ratio_p])
 
         aoi_mask_band = None
         aoi_mask_ds = None
@@ -743,9 +791,22 @@ def stack_nisar_timeseries(
                 if src_ds is not None:
                     s_cols, s_rows = src_ds.RasterXSize, src_ds.RasterYSize
                     s_gt = src_ds.GetGeoTransform()
+                    s_proj = src_ds.GetProjection()
+                    crs_match = False
+                    try:
+                        srs_src = osr.SpatialReference()
+                        srs_tgt = osr.SpatialReference()
+                        srs_src.ImportFromWkt(s_proj or "")
+                        srs_tgt.ImportFromWkt(proj or "")
+                        crs_match = bool(srs_src.IsSame(srs_tgt))
+                    except Exception:
+                        crs_match = (s_proj == proj)
                     same_grid = (
-                        s_cols == cols and s_rows == rows and
-                        abs(s_gt[0] - gt[0]) <= 5.0 and abs(s_gt[3] - gt[3]) <= 5.0
+                        crs_match
+                        and s_cols == cols and s_rows == rows
+                        and abs(s_gt[1] - gt[1]) <= 1e-6 and abs(s_gt[5] - gt[5]) <= 1e-6
+                        and abs(s_gt[0] - gt[0]) <= 0.1 * abs(gt[1])
+                        and abs(s_gt[3] - gt[3]) <= 0.1 * abs(gt[5])
                     )
                     warped_ds = None
                     if not same_grid:

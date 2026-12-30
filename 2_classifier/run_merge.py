@@ -8,7 +8,8 @@ satellite tracks into a single seamless national GeoTIFF crop map.
 
 Features:
   - Multi-track Confidence Blending: Assigns overlapping pixels to the orbit with higher confidence.
-  - Morphological Sieve Filtering: Eliminates isolated single-pixel noise clumps (<10 pixels).
+  - Parcel-Level LPIS Consensus (lpis mode): Unifies overlapping track predictions per parcel with zero fractures.
+  - Morphological Sieve Filtering: Eliminates isolated noise clumps (<4 pixels in slic/sam modes; skipped in lpis mode).
   - Cropland Masking: Automatically clips results to the official national agricultural mask.
   - Multi-scale Pyramids: Builds external .ovr overviews for instant GIS rendering.
 

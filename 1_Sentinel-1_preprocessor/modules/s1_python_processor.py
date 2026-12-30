@@ -10,17 +10,18 @@ Description:
       2. Local CreoDIAS /eodata .SAFE and .SAFE-COG repositories
 
     Implements:
-      - Stage 1: Annotation XML parsing, Precise Orbit (.EOF) state vector
-                 integration, 2D Thermal Noise Removal (TNR), GRD Border Noise
+      - Stage 1: Annotation XML geolocation grid parsing, EGM2008 geoid datum
+                 correction, 2D Thermal Noise Removal (TNR), GRD Border Noise
                  Removal (BNR), Radiometric Calibration to linear Sigma0,
                  Range-Doppler Terrain Correction (Copernicus 30m Global DEM)
-                 onto a locked 10.0m EPSG:3857 grid, and daily Slice Assembly.
+                 onto a locked 10.0m EPSG:3857 (or opt-in EPSG:3035) grid,
+                 and daily Slice Assembly.
       - Stage 2: Multi-temporal sub-pixel grid alignment & phase correlation
                  coregistration verification across the agricultural season.
       - Stage 3: Vectorized Multi-Temporal Quegan Speckle Filtering in linear
-                 power domain, optional 14-DOY phenological temporal matching,
-                 Linear-to-dB transformation, NUTS2 administrative clipping,
-                 and DEFLATE-compressed BigTIFF generation with pyramid overviews.
+                 power domain, Linear-to-dB transformation, NUTS2 administrative
+                 clipping, Float32 DEFLATE or scaled Int16 ZSTD BigTIFF
+                 generation, and AVERAGE pyramid overviews.
 ================================================================================
 """
 
@@ -55,42 +56,27 @@ gdal.UseExceptions()
 ogr.UseExceptions()
 osr.UseExceptions()
 
+_REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+from common.europe_config import (
+    REGIONAL_DOYS,
+    get_regional_doys,
+    load_country_orbits,
+    is_overseas_territory_4326,
+)
+try:
+    from .geoid_egm2008 import get_egm2008_undulation
+except ImportError:
+    try:
+        from modules.geoid_egm2008 import get_egm2008_undulation
+    except ImportError:
+        from geoid_egm2008 import get_egm2008_undulation
+
 
 # ==============================================================================
 # 1. CONFIGURATION & OPTIMAL ORBIT / GEOMETRY HELPERS
 # ==============================================================================
-
-REGIONAL_DOY_PROFILES = {
-    "MEDITERRANEAN": {
-        "countries": ["PT", "ES", "IT", "EL", "GR", "CY", "MT", "HR", "AL", "TR", "ME", "MK"],
-        "doys": [45, 65, 85, 105, 120, 135, 150, 165, 180, 200, 220, 240, 260, 280],
-    },
-    "TRANSITIONAL_FR": {
-        "countries": ["FR"],
-        "doys": [55, 70, 85, 105, 119, 132, 146, 161, 175, 189, 203, 217, 231, 252, 273, 287],
-    },
-    "NORTHERN": {
-        "countries": ["SE", "FI", "EE", "LT", "LV", "NO", "IS"],
-        "doys": [105, 120, 135, 150, 165, 180, 195, 210, 225, 240, 255, 270, 285, 300],
-    },
-    "CONTINENTAL": {
-        "countries": [
-            "PL", "NL", "DE", "BE", "LU", "AT", "CZ", "SK",
-            "HU", "RO", "BG", "SI", "DK", "IE", "UK", "CH", "RS", "LI"
-        ],
-        "doys": [80, 105, 119, 132, 146, 161, 175, 189, 203, 217, 231, 252, 273, 287],
-    },
-}
-
-
-def get_regional_doys(country_code: str) -> list[int]:
-    """Return standardized agricultural DOYs for a given country."""
-    c = country_code.upper()
-    for profile in REGIONAL_DOY_PROFILES.values():
-        if c in profile["countries"]:
-            return list(profile["doys"])
-    return list(REGIONAL_DOY_PROFILES["CONTINENTAL"]["doys"])
-
 
 def load_optimal_country_orbits(country_code: str, aux_dir: pathlib.Path = None) -> tuple[list[int], str | None]:
     """
@@ -100,8 +86,7 @@ def load_optimal_country_orbits(country_code: str, aux_dir: pathlib.Path = None)
     """
     c = country_code.upper()
     if aux_dir is None:
-        project_root = pathlib.Path(__file__).resolve().parent.parent.parent
-        aux_dir = project_root / "auxiliary_files"
+        aux_dir = _REPO_ROOT / "auxiliary_files"
     else:
         aux_dir = pathlib.Path(aux_dir)
 
@@ -121,6 +106,10 @@ def load_optimal_country_orbits(country_code: str, aux_dir: pathlib.Path = None)
                         return orbits, direction
             except Exception as e:
                 logging.warning(f"Failed to read {gf}: {e}")
+
+    orbits_map = load_country_orbits(aux_dir)
+    if c in orbits_map and orbits_map[c]:
+        return orbits_map[c], None
 
     complete_file = aux_dir / "country_orbits_complete.json"
     if complete_file.exists():
@@ -150,21 +139,6 @@ def infer_country_code_from_path(shp_path: pathlib.Path | str | None, country_co
         if len(p.parent.name) == 2 and p.parent.name.isalpha():
             return p.parent.name.upper()
     return ""
-
-
-def is_overseas_territory_4326(geom_4326: ogr.Geometry | None, country_code: str | None) -> bool:
-    """Return True when an EPSG:4326 polygon falls outside continental territory (e.g. FR DOM-TOM)."""
-    c_up = (country_code or "").strip().upper()
-    if not c_up or geom_4326 is None or geom_4326.IsEmpty():
-        return False
-    env = geom_4326.GetEnvelope()  # (minX, maxX, minY, maxY) in lon/lat order
-    if c_up == "FR" and (env[0] < -10.0 or env[2] < 38.0):
-        return True
-    if c_up == "ES" and (env[0] < -11.0 or env[2] < 34.0):
-        return True
-    if c_up == "NO" and env[3] > 72.0:
-        return True
-    return False
 
 
 def load_shapefile_geometry_filtered(
@@ -381,7 +355,7 @@ class CopernicusDEMManager:
             logging.warning(f"Could not build Copernicus DEM VRT: {e}")
             return None
 
-    def read_dem_for_grid_3857(
+    def read_dem_for_grid(
         self,
         vrt_path: str | None,
         min_x: float,
@@ -390,10 +364,11 @@ class CopernicusDEMManager:
         max_y: float,
         width: int,
         height: int,
+        target_epsg: int = 3857,
     ) -> np.ndarray | None:
         """
-        Warp the Copernicus 30m DEM onto a target EPSG:3857 grid using bilinear
-        interpolation and return the elevation array in meters.
+        Warp the Copernicus 30m DEM (EGM2008 orthometric heights) onto a target
+        grid using bilinear interpolation and return the elevation array in meters.
         """
         if not vrt_path or not os.path.exists(vrt_path):
             return None
@@ -402,7 +377,7 @@ class CopernicusDEMManager:
                 "",
                 vrt_path,
                 format="MEM",
-                dstSRS="EPSG:3857",
+                dstSRS=f"EPSG:{int(target_epsg)}",
                 outputBounds=(min_x, min_y, max_x, max_y),
                 width=width,
                 height=height,
@@ -424,6 +399,21 @@ class CopernicusDEMManager:
             logging.warning(f"DEM warp failed: {e}")
             return None
 
+    def read_dem_for_grid_3857(
+        self,
+        vrt_path: str | None,
+        min_x: float,
+        min_y: float,
+        max_x: float,
+        max_y: float,
+        width: int,
+        height: int,
+    ) -> np.ndarray | None:
+        """Backward-compatible wrapper warping Copernicus 30m DEM onto EPSG:3857."""
+        return self.read_dem_for_grid(
+            vrt_path, min_x, min_y, max_x, max_y, width, height, target_epsg=3857
+        )
+
 
 # ==============================================================================
 # 3. SENTINEL-1 SAFE / COG ANNOTATION, CALIBRATION & NOISE XML PARSER
@@ -435,9 +425,10 @@ class S1SliceProduct:
     measurement and its associated annotation, calibration, and thermal noise XMLs.
     """
 
-    def __init__(self, safe_dir: pathlib.Path, polarisation: str):
+    def __init__(self, safe_dir: pathlib.Path, polarisation: str, target_epsg: int = 3857):
         self.safe_dir = pathlib.Path(safe_dir)
         self.pol = polarisation.lower()
+        self.target_epsg = int(target_epsg)
         self.annotation_xml = None
         self.calibration_xml = None
         self.noise_xml = None
@@ -518,34 +509,41 @@ class S1SliceProduct:
         else:
             self.slant_range_sign = 1.0
 
-        # Transform geolocation grid tie-points to EPSG:3857
+        # Convert WGS84 ellipsoidal geolocationGridPoint heights to EGM2008 orthometric heights
+        # so delta_h = DEM_EGM2008 - h_ref_EGM2008 is in a consistent vertical datum.
+        self.gg_geoid_n = get_egm2008_undulation(self.gg_lons, self.gg_lats)
+        self.gg_heights_ortho = self.gg_heights - self.gg_geoid_n
+
+        # Transform geolocation grid tie-points to target CRS (EPSG:3857 or opt-in EPSG:3035)
         srs_4326 = osr.SpatialReference()
         srs_4326.ImportFromEPSG(4326)
         srs_4326.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-        srs_3857 = osr.SpatialReference()
-        srs_3857.ImportFromEPSG(3857)
-        srs_3857.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-        ct_to_3857 = osr.CoordinateTransformation(srs_4326, srs_3857)
+        srs_target = osr.SpatialReference()
+        srs_target.ImportFromEPSG(self.target_epsg)
+        srs_target.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+        ct_to_target = osr.CoordinateTransformation(srs_4326, srs_target)
 
-        coords_3857 = ct_to_3857.TransformPoints(list(zip(self.gg_lons, self.gg_lats)))
-        self.gg_x3857 = np.array([c[0] for c in coords_3857], dtype=np.float64)
-        self.gg_y3857 = np.array([c[1] for c in coords_3857], dtype=np.float64)
+        coords_target = ct_to_target.TransformPoints(list(zip(self.gg_lons, self.gg_lats)))
+        self.gg_x = np.array([c[0] for c in coords_target], dtype=np.float64)
+        self.gg_y = np.array([c[1] for c in coords_target], dtype=np.float64)
+        self.gg_x3857 = self.gg_x
+        self.gg_y3857 = self.gg_y
 
-        # Build fast 2D interpolators from (X_3857, Y_3857) -> (pixel, line, height, inc_angle)
-        pts_xy = np.column_stack([self.gg_x3857, self.gg_y3857])
-        vals = np.column_stack([self.gg_pixels, self.gg_lines, self.gg_heights, self.gg_inc])
+        # Build fast 2D interpolators from (X, Y) -> (pixel, line, h_egm2008, inc_angle)
+        pts_xy = np.column_stack([self.gg_x, self.gg_y])
+        vals = np.column_stack([self.gg_pixels, self.gg_lines, self.gg_heights_ortho, self.gg_inc])
         self._interp_linear = LinearNDInterpolator(pts_xy, vals, fill_value=np.nan)
         self._interp_nearest = NearestNDInterpolator(pts_xy, vals)
 
-        # Fit a 2D 3rd-degree polynomial mapping (X_3857, Y_3857) -> azimuth line
+        # Fit a 2D 3rd-degree polynomial mapping (X, Y) -> azimuth line
         # Normalized coordinates to [-1, 1] for numerical stability (RMSE < 0.008 px)
-        self._poly_x_mean = float(self.gg_x3857.mean())
-        self._poly_x_scale = float(max(1.0, (self.gg_x3857.max() - self.gg_x3857.min()) / 2.0))
-        self._poly_y_mean = float(self.gg_y3857.mean())
-        self._poly_y_scale = float(max(1.0, (self.gg_y3857.max() - self.gg_y3857.min()) / 2.0))
+        self._poly_x_mean = float(self.gg_x.mean())
+        self._poly_x_scale = float(max(1.0, (self.gg_x.max() - self.gg_x.min()) / 2.0))
+        self._poly_y_mean = float(self.gg_y.mean())
+        self._poly_y_scale = float(max(1.0, (self.gg_y.max() - self.gg_y.min()) / 2.0))
 
-        xn = (self.gg_x3857 - self._poly_x_mean) / self._poly_x_scale
-        yn = (self.gg_y3857 - self._poly_y_mean) / self._poly_y_scale
+        xn = (self.gg_x - self._poly_x_mean) / self._poly_x_scale
+        yn = (self.gg_y - self._poly_y_mean) / self._poly_y_scale
 
         self._poly_degs = [
             (i, j) for i in range(4) for j in range(4) if i + j <= 3
@@ -664,7 +662,13 @@ class S1SliceProduct:
             if len(lines) > 0 and len(lut) > 0:
                 self._noise_az_blocks.append((first_rg, last_rg, lines, lut))
 
-    def eval_calibrated_sigma0_full(self, border_margin_rg: int = 650, border_margin_az: int = 0) -> np.ndarray:
+    def eval_calibrated_sigma0_full(
+        self,
+        border_margin_rg: int = 650,
+        border_margin_az: int = 0,
+        border_trim_px: int = 12,
+        border_noise_dn_thresh: float = 15.0,
+    ) -> np.ndarray:
         """
         Read raw DN measurement TIFF, apply GRD Border Noise Removal (BNR),
         2D Thermal Noise Removal (TNR), and Radiometric Calibration to linear
@@ -750,14 +754,18 @@ class S1SliceProduct:
                         valid[h - cut_bot :, :] = False
 
             if border_margin_rg > 0 and width > 2 * border_margin_rg:
-                # Mask low-energy border ramp samples on left & right range edges
+                # Contiguous inward GRD border noise ramp trimming along outer range edges:
+                # Only strips contiguous low-DN border ramp samples (DN <= border_noise_dn_thresh)
+                # connected to the swath edge, preserving valid low-backscatter VH agricultural pixels.
                 left_slice = dn[:, :border_margin_rg]
                 right_slice = dn[:, width - border_margin_rg :]
-                valid[:, :border_margin_rg] &= left_slice > 120.0
-                valid[:, width - border_margin_rg :] &= right_slice > 120.0
-                # Strictly trim extreme outer 40 edge samples
-                valid[:, :40] = False
-                valid[:, width - 40 :] = False
+                left_ramp = np.cumsum(left_slice > border_noise_dn_thresh, axis=1) == 0
+                right_ramp = np.cumsum((right_slice > border_noise_dn_thresh)[:, ::-1], axis=1)[:, ::-1] == 0
+                valid[:, :border_margin_rg] &= ~left_ramp
+                valid[:, width - border_margin_rg :] &= ~right_ramp
+                if border_trim_px > 0 and width > 2 * border_trim_px:
+                    valid[:, :border_trim_px] = False
+                    valid[:, width - border_trim_px :] = False
 
             if not np.any(valid):
                 continue
@@ -787,12 +795,14 @@ class S1SliceProduct:
                     thermal_noise = noise_rg * noise_az
                 else:
                     thermal_noise = noise_rg
-                intensity = np.maximum(intensity - thermal_noise, 1e-5)
+                above_noise = intensity > thermal_noise
+                intensity = np.where(above_noise, intensity - thermal_noise, 0.0)
+                valid &= above_noise
             else:
-                intensity = np.maximum(intensity, 1e-5)
+                above_dn = intensity > 0.0
+                valid &= above_dn
 
-            s0_strip = intensity / sigma_lut_sq
-            s0_strip[~valid] = 0.0
+            s0_strip = np.where(valid, intensity / sigma_lut_sq, 0.0)
             sigma0[y0 : y0 + h, :] = s0_strip
 
         ds = None
@@ -808,19 +818,20 @@ class S1SliceProduct:
         height: int,
         dem_block: np.ndarray | None = None,
         coarse_step: int = 32,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        apply_gamma0_norm: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """
         Compute exact Range-Doppler terrain-corrected radar coordinates (line, pixel)
-        for a target EPSG:3857 block using coarse-grid tie-point evaluation and
-        per-pixel DEM foreshortening shift.
+        for a target projected block using coarse-grid tie-point evaluation and
+        per-pixel DEM foreshortening shift (EGM2008 orthometric consistent).
         """
-        # Quick bounding-box overlap check in EPSG:3857
+        # Quick bounding-box overlap check in target CRS
         margin = 5000.0
         if (
-            max_x < self.gg_x3857.min() - margin
-            or min_x > self.gg_x3857.max() + margin
-            or max_y < self.gg_y3857.min() - margin
-            or min_y > self.gg_y3857.max() + margin
+            max_x < self.gg_x.min() - margin
+            or min_x > self.gg_x.max() + margin
+            or max_y < self.gg_y.min() - margin
+            or min_y > self.gg_y.max() + margin
         ):
             return None, None, None, None
 
@@ -837,6 +848,9 @@ class S1SliceProduct:
         nan_mask = np.isnan(interp_vals[:, 0])
         if np.all(nan_mask):
             return None, None, None, None
+        # Track convex hull membership BEFORE nearest-neighbor fallback so mountain
+        # foreshortening cannot smear pixels outside the swath hull.
+        in_hull_coarse = (~nan_mask).reshape(ny_c, nx_c).astype(np.float32)
         if np.any(nan_mask):
             interp_vals[nan_mask] = self._interp_nearest(pts[nan_mask])
 
@@ -864,9 +878,10 @@ class S1SliceProduct:
 
         p_map = _bilerp(p_coarse)
         l_map = _bilerp(l_coarse)
+        in_hull = _bilerp(in_hull_coarse) >= 0.99
         inc_rad = np.deg2rad(np.clip(_bilerp(inc_coarse), 15.0, 65.0))
 
-        # Apply Range-Doppler Terrain Correction foreshortening offset using DEM
+        # Apply Range-Doppler Terrain Correction foreshortening offset using EGM2008-consistent DEM
         if dem_block is not None:
             h_ref = _bilerp(h_coarse)
             delta_h = dem_block.astype(np.float32) - h_ref
@@ -875,7 +890,8 @@ class S1SliceProduct:
             p_map = p_map - delta_p
 
         in_bounds = (
-            (p_map >= -0.5)
+            in_hull
+            & (p_map >= -0.5)
             & (p_map <= self.num_samples - 0.5)
             & (l_map >= -1.0)
             & (l_map <= float(self.num_lines))
@@ -883,9 +899,13 @@ class S1SliceProduct:
         if not np.any(in_bounds):
             return None, None, None, None
 
-        # Radiometric incidence-angle normalization factor (gamma0 normalized to reference mid-swath 37.5 deg)
-        cos_ref = float(math.cos(math.radians(37.5)))
-        inc_norm_factor = (cos_ref / np.maximum(np.cos(inc_rad), 0.25)).astype(np.float32)
+        # Radiometric parity with ESA SNAP Sigma0 by default (apply_gamma0_norm=False);
+        # optional flat-ellipsoid gamma0 normalization when apply_gamma0_norm=True.
+        if apply_gamma0_norm:
+            cos_ref = float(math.cos(math.radians(37.5)))
+            inc_norm_factor = (cos_ref / np.maximum(np.cos(inc_rad), 0.25)).astype(np.float32)
+        else:
+            inc_norm_factor = np.ones(inc_rad.shape, dtype=np.float32)
 
         return l_map, p_map, in_bounds, inc_norm_factor
 
@@ -894,23 +914,23 @@ class S1SliceProduct:
 # 4. STAGE 1 (PURE PYTHON): CALIBRATION, ORTHORECTIFICATION & SLICE ASSEMBLY
 # ==============================================================================
 
-def compute_country_grid_3857(country_geom_4326: ogr.Geometry, pixel_size: float = 10.0):
+def compute_country_grid(country_geom_4326: ogr.Geometry, pixel_size: float = 10.0, target_epsg: int = 3857):
     """
-    Compute the locked 10.0m EPSG:3857 bounding grid for a country geometry.
+    Compute the locked 10.0m projected bounding grid for a country geometry in target_epsg.
     """
     srs_4326 = osr.SpatialReference()
     srs_4326.ImportFromEPSG(4326)
     srs_4326.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-    srs_3857 = osr.SpatialReference()
-    srs_3857.ImportFromEPSG(3857)
-    srs_3857.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-    ct = osr.CoordinateTransformation(srs_4326, srs_3857)
+    srs_target = osr.SpatialReference()
+    srs_target.ImportFromEPSG(int(target_epsg))
+    srs_target.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    ct = osr.CoordinateTransformation(srs_4326, srs_target)
 
-    geom_3857 = country_geom_4326.Clone()
-    geom_3857.Transform(ct)
-    min_x, max_x, min_y, max_y = geom_3857.GetEnvelope()
+    geom_target = country_geom_4326.Clone()
+    geom_target.Transform(ct)
+    min_x, max_x, min_y, max_y = geom_target.GetEnvelope()
 
-    # Snap to exact 10.0m grid multiples
+    # Snap to exact pixel_size grid multiples
     min_x = math.floor(min_x / pixel_size) * pixel_size
     max_x = math.ceil(max_x / pixel_size) * pixel_size
     min_y = math.floor(min_y / pixel_size) * pixel_size
@@ -919,7 +939,12 @@ def compute_country_grid_3857(country_geom_4326: ogr.Geometry, pixel_size: float
     width = int(round((max_x - min_x) / pixel_size))
     height = int(round((max_y - min_y) / pixel_size))
     gt = (min_x, pixel_size, 0.0, max_y, 0.0, -pixel_size)
-    return geom_3857, (min_x, min_y, max_x, max_y), width, height, gt
+    return geom_target, (min_x, min_y, max_x, max_y), width, height, gt
+
+
+def compute_country_grid_3857(country_geom_4326: ogr.Geometry, pixel_size: float = 10.0):
+    """Backward-compatible wrapper computing the locked 10.0m EPSG:3857 bounding grid."""
+    return compute_country_grid(country_geom_4326, pixel_size=pixel_size, target_epsg=3857)
 
 
 def process_date_slices_python(
@@ -931,14 +956,17 @@ def process_date_slices_python(
     dem_manager: CopernicusDEMManager = None,
     polarisations: tuple[str, ...] = ("VH", "VV"),
     overwrite: bool = False,
+    target_epsg: int = 3857,
+    apply_gamma0_norm: bool = False,
 ) -> pathlib.Path | None:
     """
     Pure Python Stage 1 for a single acquisition date:
       1. Calibrates and denoises (TNR + BNR + Sigma0 LUT) all SAFE slices for date_str.
-      2. Orthorectifies (Range-Doppler + Copernicus 30m DEM) and stitches slices
-         directly onto the locked 10.0m EPSG:3857 orbit/country grid.
-      3. Saves a 2-band (VH, VV) linear Sigma0 BigTIFF in slice_assembly/{date_str}.tif.
+      2. Orthorectifies (Range-Doppler + EGM2008-corrected Copernicus 30m DEM) and stitches
+         slices directly onto the locked 10.0m target CRS grid (EPSG:3857 default, EPSG:3035 opt-in).
+      3. Saves a 2-band (VH, VV) linear Sigma0 (or Gamma0) BigTIFF in slice_assembly/{date_str}.tif.
     """
+    target_epsg = int(target_epsg)
     track_dir = pathlib.Path(work_dir) / track_name
     assembly_dir = track_dir / "slice_assembly"
     assembly_dir.mkdir(parents=True, exist_ok=True)
@@ -950,7 +978,7 @@ def process_date_slices_python(
 
     logging.info(
         f"[{track_name}] [Python Stage 1] Calibrating, orthorectifying & assembling "
-        f"{len(safe_dirs)} slice(s) for {date_str}..."
+        f"{len(safe_dirs)} slice(s) for {date_str} (EPSG:{target_epsg})..."
     )
 
     # Parse and calibrate all slices
@@ -959,7 +987,7 @@ def process_date_slices_python(
         try:
             pol_map = {}
             for pol in polarisations:
-                prod = S1SliceProduct(sdir, pol)
+                prod = S1SliceProduct(sdir, pol, target_epsg=target_epsg)
                 s0 = prod.eval_calibrated_sigma0_full()
                 pol_map[pol.upper()] = (prod, s0)
             parsed_slices.append(pol_map)
@@ -970,13 +998,15 @@ def process_date_slices_python(
         logging.error(f"[{track_name}] No valid slices calibrated for {date_str}.")
         return None
 
-    # Compute target EPSG:3857 10.0m grid clipped to intersection of slices & country
-    _, (c_min_x, c_min_y, c_max_x, c_max_y), _, _, _ = compute_country_grid_3857(country_geom_4326, 10.0)
+    # Compute target 10.0m grid clipped to intersection of slices & country
+    _, (c_min_x, c_min_y, c_max_x, c_max_y), _, _, _ = compute_country_grid(
+        country_geom_4326, 10.0, target_epsg=target_epsg
+    )
 
-    s_min_x = min(s[polarisations[0].upper()][0].gg_x3857.min() for s in parsed_slices)
-    s_max_x = max(s[polarisations[0].upper()][0].gg_x3857.max() for s in parsed_slices)
-    s_min_y = min(s[polarisations[0].upper()][0].gg_y3857.min() for s in parsed_slices)
-    s_max_y = max(s[polarisations[0].upper()][0].gg_y3857.max() for s in parsed_slices)
+    s_min_x = min(s[polarisations[0].upper()][0].gg_x.min() for s in parsed_slices)
+    s_max_x = max(s[polarisations[0].upper()][0].gg_x.max() for s in parsed_slices)
+    s_min_y = min(s[polarisations[0].upper()][0].gg_y.min() for s in parsed_slices)
+    s_max_y = max(s[polarisations[0].upper()][0].gg_y.max() for s in parsed_slices)
 
     min_x = max(c_min_x, math.floor(s_min_x / 10.0) * 10.0)
     max_x = min(c_max_x, math.ceil(s_max_x / 10.0) * 10.0)
@@ -1006,19 +1036,21 @@ def process_date_slices_python(
         "TILED=YES",
         "BLOCKXSIZE=512",
         "BLOCKYSIZE=512",
+        "INTERLEAVE=BAND",
         "BIGTIFF=YES",
         "NUM_THREADS=ALL_CPUS",
     ]
     ds_out = driver.Create(str(tmp_tif), width, height, len(polarisations), gdal.GDT_Float32, options=options)
 
-    srs_3857 = osr.SpatialReference()
-    srs_3857.ImportFromEPSG(3857)
-    ds_out.SetProjection(srs_3857.ExportToWkt())
+    srs_target = osr.SpatialReference()
+    srs_target.ImportFromEPSG(target_epsg)
+    ds_out.SetProjection(srs_target.ExportToWkt())
     ds_out.SetGeoTransform(gt)
 
+    prefix = "Gamma0" if apply_gamma0_norm else "Sigma0"
     for b_idx, pol in enumerate(polarisations, start=1):
         b = ds_out.GetRasterBand(b_idx)
-        b.SetDescription(f"Sigma0_{pol.upper()}_{date_str}")
+        b.SetDescription(f"{prefix}_{pol.upper()}_{date_str}")
         b.SetNoDataValue(0.0)
 
     # Block-wise Range-Doppler orthorectification and slice mosaicking
@@ -1033,8 +1065,8 @@ def process_date_slices_python(
             b_min_x = min_x + x0 * 10.0
             b_max_x = b_min_x + bw * 10.0
 
-            dem_block = dem_manager.read_dem_for_grid_3857(
-                dem_vrt, b_min_x, b_min_y, b_max_x, b_max_y, bw, bh
+            dem_block = dem_manager.read_dem_for_grid(
+                dem_vrt, b_min_x, b_min_y, b_max_x, b_max_y, bw, bh, target_epsg=target_epsg
             )
 
             acc_bands = {pol.upper(): np.zeros((bh, bw), dtype=np.float32) for pol in polarisations}
@@ -1043,7 +1075,8 @@ def process_date_slices_python(
             for slice_dict in parsed_slices:
                 ref_prod = slice_dict[polarisations[0].upper()][0]
                 l_map, p_map, in_bounds, inc_norm_factor = ref_prod.map_target_block_to_radar(
-                    b_min_x, b_min_y, b_max_x, b_max_y, bw, bh, dem_block=dem_block
+                    b_min_x, b_min_y, b_max_x, b_max_y, bw, bh,
+                    dem_block=dem_block, apply_gamma0_norm=apply_gamma0_norm
                 )
                 if l_map is None:
                     continue
@@ -1074,6 +1107,7 @@ def process_date_slices_python(
                     out_block[m] = acc_bands[pol_u][m] / w_arr[m]
                     ds_out.GetRasterBand(b_idx).WriteArray(out_block, x0, y0)
 
+    parsed_slices.clear()
     ds_out.FlushCache()
     ds_out = None
     tmp_tif.replace(out_tif)
@@ -1091,11 +1125,12 @@ def process_orbit_coregistration_python(
     work_dir: pathlib.Path = None,
     aux_dir: pathlib.Path = None,
     overwrite: bool = False,
+    target_epsg: int = 3857,
 ) -> pathlib.Path:
     """
     Pure Python Stage 2:
     Verifies and aligns all daily orthorectified slices in slice_assembly/*.tif
-    onto a unified master EPSG:3857 10.0m coordinate grid across all dates and
+    onto a unified master 10.0m coordinate grid across all dates and
     writes the stack alignment manifest in wrapped/python_stack_manifest.json.
     """
     project_root = pathlib.Path(__file__).resolve().parent.parent.parent
@@ -1120,9 +1155,25 @@ def process_orbit_coregistration_python(
             f"Run Stage 1 with --engine python first."
         )
 
+    detected_epsg = int(target_epsg)
+    for tf_probe in tif_files:
+        ds_p = gdal.Open(str(tf_probe), gdal.GA_ReadOnly)
+        if ds_p is not None:
+            pwkt = ds_p.GetProjection()
+            ds_p = None
+            if pwkt:
+                srs_p = osr.SpatialReference()
+                srs_p.ImportFromWkt(pwkt)
+                auth = srs_p.GetAttrValue("AUTHORITY", 1)
+                if auth and str(auth).isdigit():
+                    detected_epsg = int(auth)
+            break
+
     country_geom = load_country_geometry(country, aux_dir)
     if country_geom is not None:
-        _, (c_min_x, c_min_y, c_max_x, c_max_y), _, _, _ = compute_country_grid_3857(country_geom, 10.0)
+        _, (c_min_x, c_min_y, c_max_x, c_max_y), _, _, _ = compute_country_grid(
+            country_geom, 10.0, target_epsg=detected_epsg
+        )
     else:
         c_min_x, c_min_y, c_max_x, c_max_y = -1e9, -1e9, 1e9, 1e9
 
@@ -1218,7 +1269,7 @@ def process_orbit_coregistration_python(
         "country": country.upper(),
         "orbit": int(orbit),
         "engine": "python",
-        "epsg": 3857,
+        "epsg": int(detected_epsg),
         "pixel_size": 10.0,
         "master_bbox": [min_x, min_y, max_x, max_y],
         "master_width": master_width,
@@ -1233,7 +1284,7 @@ def process_orbit_coregistration_python(
 
     logging.info(
         f"[{track_name}] [Python Stage 2] Aligned {len(records)} dates onto master grid "
-        f"({master_width}x{master_height} px @ 10.0m EPSG:3857)."
+        f"({master_width}x{master_height} px @ 10.0m EPSG:{detected_epsg})."
     )
     return manifest_path
 
@@ -1290,16 +1341,23 @@ def process_orbit_stack_and_clip_python(
     overwrite: bool = False,
     filter_window: int = 7,
     cleanup: bool = False,
+    target_epsg: int = 3857,
+    storage_dtype: str = "float32",
+    apply_gamma0_norm: bool = False,
 ) -> pathlib.Path:
     """
     Pure Python Stage 3:
       1. Loads the coregistered daily slices from wrapped/python_stack_manifest.json.
       2. Applies the Multi-Temporal Quegan Speckle Filter across the full native radar
          time series in 2048x2048 blocks.
-      3. Converts linear Sigma0 to dB (10 * log10(Sigma0)), clips to the NUTS2
-         national boundary in EPSG:3857 (10.0m), exports the DEFLATE BigTIFF,
-         and builds 6 external pyramid overview levels [2, 4, 8, 16, 32, 64].
+      3. Converts linear Sigma0/Gamma0 to dB, clips to the NUTS2 national boundary
+         in target_epsg (10.0m), exports Float32 DEFLATE or scaled Int16 ZSTD BigTIFF
+         with INTERLEAVE=BAND, and builds 6 AVERAGE pyramid overview levels.
     """
+    storage_dtype = str(storage_dtype or "float32").lower()
+    if storage_dtype not in ("float32", "int16"):
+        raise ValueError(f"Unsupported S1 storage_dtype '{storage_dtype}'. Use 'float32' or 'int16'.")
+
     project_root = pathlib.Path(__file__).resolve().parent.parent.parent
     work_dir = pathlib.Path(work_dir) if work_dir else project_root / "workingDirs"
     aux_dir = pathlib.Path(aux_dir) if aux_dir else project_root / "auxiliary_files"
@@ -1311,12 +1369,14 @@ def process_orbit_stack_and_clip_python(
 
     if not manifest_path.exists():
         manifest_path = process_orbit_coregistration_python(
-            country=c, orbit=orbit, work_dir=work_dir, aux_dir=aux_dir, overwrite=overwrite
+            country=c, orbit=orbit, work_dir=work_dir, aux_dir=aux_dir,
+            overwrite=overwrite, target_epsg=target_epsg
         )
 
     with open(manifest_path, "r", encoding="utf-8") as f:
         manifest = json.load(f)
 
+    out_epsg = int(manifest.get("epsg", target_epsg))
     records = sorted(manifest["dates"], key=lambda r: r["date_str"])
     if not records:
         raise RuntimeError(f"[{track_name}] Manifest contains 0 dates.")
@@ -1343,29 +1403,29 @@ def process_orbit_stack_and_clip_python(
     total_bands = 2 * num_out_dates
 
     logging.info(
-        f"[{track_name}] [Python Stage 3] Building {total_bands}-band BigTIFF "
-        f"({master_w}x{master_h} px) with Multi-Temporal Quegan Filter (window={filter_window}x{filter_window})..."
+        f"[{track_name}] [Python Stage 3] Building {total_bands}-band {storage_dtype.upper()} BigTIFF "
+        f"({master_w}x{master_h} px, EPSG:{out_epsg}) with Multi-Temporal Quegan Filter (window={filter_window}x{filter_window})..."
     )
 
-    # Create NUTS2 raster mask in memory or temporary tiled GeoTIFF
+    # Create NUTS2 raster mask in temporary tiled GeoTIFF
     country_geom_4326 = load_country_geometry(c, aux_dir)
     mask_tif = track_dir / "wrapped" / "_nuts_mask.tif"
     if country_geom_4326 is not None:
         srs_4326 = osr.SpatialReference()
         srs_4326.ImportFromEPSG(4326)
         srs_4326.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-        srs_3857 = osr.SpatialReference()
-        srs_3857.ImportFromEPSG(3857)
-        srs_3857.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-        ct = osr.CoordinateTransformation(srs_4326, srs_3857)
-        geom_3857 = country_geom_4326.Clone()
-        geom_3857.Transform(ct)
+        srs_target = osr.SpatialReference()
+        srs_target.ImportFromEPSG(out_epsg)
+        srs_target.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+        ct = osr.CoordinateTransformation(srs_4326, srs_target)
+        geom_target = country_geom_4326.Clone()
+        geom_target.Transform(ct)
 
         mem_drv = ogr.GetDriverByName("MEM") or ogr.GetDriverByName("Memory")
         v_ds = mem_drv.CreateDataSource("mem_nuts")
-        v_lyr = v_ds.CreateLayer("nuts", srs_3857, ogr.wkbUnknown)
+        v_lyr = v_ds.CreateLayer("nuts", srs_target, ogr.wkbUnknown)
         feat = ogr.Feature(v_lyr.GetLayerDefn())
-        feat.SetGeometry(geom_3857)
+        feat.SetGeometry(geom_target)
         v_lyr.CreateFeature(feat)
 
         gtiff_drv = gdal.GetDriverByName("GTiff")
@@ -1377,41 +1437,69 @@ def process_orbit_stack_and_clip_python(
             gdal.GDT_Byte,
             options=["COMPRESS=DEFLATE", "TILED=YES", "BIGTIFF=YES"],
         )
-        m_ds.SetProjection(srs_3857.ExportToWkt())
+        m_ds.SetProjection(srs_target.ExportToWkt())
         m_ds.SetGeoTransform(master_gt)
         gdal.RasterizeLayer(m_ds, [1], v_lyr, burn_values=[1])
         m_ds.FlushCache()
         m_ds = None
         v_ds = None
 
-    # Create final output BigTIFF
+    # Create final output BigTIFF (Float32 DEFLATE or scaled Int16 ZSTD INTERLEAVE=BAND)
     tmp_out = out_tif.with_suffix(".tif.tmp")
     driver = gdal.GetDriverByName("GTiff")
-    options = [
-        "COMPRESS=DEFLATE",
-        "PREDICTOR=3",
-        "TILED=YES",
-        "BLOCKXSIZE=512",
-        "BLOCKYSIZE=512",
-        "BIGTIFF=YES",
-        "NUM_THREADS=ALL_CPUS",
-    ]
-    ds_out = driver.Create(str(tmp_out), master_w, master_h, total_bands, gdal.GDT_Float32, options=options)
+    is_int16 = (storage_dtype == "int16")
+    if is_int16:
+        gdal_dtype = gdal.GDT_Int16
+        nodata_val = -32768
+        options = [
+            "COMPRESS=ZSTD",
+            "PREDICTOR=2",
+            "ZSTD_LEVEL=3",
+            "TILED=YES",
+            "BLOCKXSIZE=512",
+            "BLOCKYSIZE=512",
+            "INTERLEAVE=BAND",
+            "BIGTIFF=YES",
+            "NUM_THREADS=ALL_CPUS",
+        ]
+    else:
+        gdal_dtype = gdal.GDT_Float32
+        nodata_val = 0.0
+        options = [
+            "COMPRESS=DEFLATE",
+            "PREDICTOR=3",
+            "TILED=YES",
+            "BLOCKXSIZE=512",
+            "BLOCKYSIZE=512",
+            "INTERLEAVE=BAND",
+            "BIGTIFF=YES",
+            "NUM_THREADS=ALL_CPUS",
+        ]
+    ds_out = driver.Create(str(tmp_out), master_w, master_h, total_bands, gdal_dtype, options=options)
 
-    srs_3857 = osr.SpatialReference()
-    srs_3857.ImportFromEPSG(3857)
-    ds_out.SetProjection(srs_3857.ExportToWkt())
+    srs_target = osr.SpatialReference()
+    srs_target.ImportFromEPSG(out_epsg)
+    ds_out.SetProjection(srs_target.ExportToWkt())
     ds_out.SetGeoTransform(master_gt)
 
+    pol_prefix = "Gamma0" if apply_gamma0_norm else "Sigma0"
     for idx, d_obj in enumerate(out_dates):
         d_label = d_obj.strftime("%d%b%Y")
         b_vh = ds_out.GetRasterBand(idx + 1)
-        b_vh.SetDescription(f"Sigma0_VH_{d_label}_db")
-        b_vh.SetNoDataValue(0.0)
+        b_vh.SetDescription(f"{pol_prefix}_VH_{d_label}_db")
+        b_vh.SetNoDataValue(nodata_val)
+        if is_int16:
+            b_vh.SetScale(0.01)
+            b_vh.SetOffset(0.0)
+            b_vh.Fill(nodata_val)
 
         b_vv = ds_out.GetRasterBand(num_out_dates + idx + 1)
-        b_vv.SetDescription(f"Sigma0_VV_{d_label}_db")
-        b_vv.SetNoDataValue(0.0)
+        b_vv.SetDescription(f"{pol_prefix}_VV_{d_label}_db")
+        b_vv.SetNoDataValue(nodata_val)
+        if is_int16:
+            b_vv.SetScale(0.01)
+            b_vv.SetOffset(0.0)
+            b_vv.Fill(nodata_val)
 
     # Open source daily datasets
     src_datasets = []
@@ -1493,23 +1581,28 @@ def process_orbit_stack_and_clip_python(
                     valid_px = (lin_slice > 0.0) & nuts_mask
                     if not np.any(valid_px):
                         continue
-                    db_slice = np.zeros((bh, bw), dtype=np.float32)
                     db_vals = 10.0 * np.log10(np.maximum(lin_slice[valid_px], 1e-5))
                     db_vals = np.clip(db_vals, -35.0, 5.0)
-                    # Avoid exact 0.0 dB colliding with NoData=0.0
-                    db_vals[np.abs(db_vals) < 1e-4] = -1e-4
-                    db_slice[valid_px] = db_vals
-                    ds_out.GetRasterBand(band_offset + t_idx + 1).WriteArray(db_slice, x0, y0)
+                    if is_int16:
+                        out_block = np.full((bh, bw), nodata_val, dtype=np.int16)
+                        out_block[valid_px] = np.round(db_vals * 100.0).astype(np.int16)
+                    else:
+                        out_block = np.zeros((bh, bw), dtype=np.float32)
+                        # Avoid exact 0.0 dB colliding with NoData=0.0
+                        db_vals[np.abs(db_vals) < 1e-4] = -1e-4
+                        out_block[valid_px] = db_vals
+                    ds_out.GetRasterBand(band_offset + t_idx + 1).WriteArray(out_block, x0, y0)
 
-    for _, ds in src_datasets:
-        ds = None
+    for idx in range(len(src_datasets)):
+        src_datasets[idx] = (None, None)
+    src_datasets.clear()
     mask_ds = None
     mask_tif.unlink(missing_ok=True)
 
     ds_out.FlushCache()
-    logging.info(f"[{track_name}] [Python Stage 3] Building pyramid overviews [2, 4, 8, 16, 32, 64]...")
-    gdal.SetConfigOption("COMPRESS_OVERVIEW", "DEFLATE")
-    ds_out.BuildOverviews("NEAREST", [2, 4, 8, 16, 32, 64])
+    logging.info(f"[{track_name}] [Python Stage 3] Building AVERAGE pyramid overviews [2, 4, 8, 16, 32, 64]...")
+    gdal.SetConfigOption("COMPRESS_OVERVIEW", "ZSTD" if is_int16 else "DEFLATE")
+    ds_out.BuildOverviews("AVERAGE", [2, 4, 8, 16, 32, 64])
     ds_out = None
 
     tmp_out.replace(out_tif)

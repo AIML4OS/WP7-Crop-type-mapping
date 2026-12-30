@@ -11,6 +11,10 @@ from collections import defaultdict
 from osgeo import ogr, osr
 
 import os
+_REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+from common.europe_config import COUNTRY_ORBITS
 
 # ================= CONFIGURATION =================
 # How to run the script for a selected country (e.g., Poland - PL, France - FR, Austria - AT):
@@ -1171,6 +1175,8 @@ def process_orbit_cog(
     max_workers: int = 4,
     engine: str = "python",
     overwrite: bool = False,
+    target_epsg: int = 3857,
+    apply_gamma0_norm: bool = False,
 ):
     """Programmatic API to calibrate and slice a specific Sentinel-1 COG orbit."""
     start = datetime.datetime.strptime(start_date, "%Y-%m-%d").date() if isinstance(start_date, str) else start_date
@@ -1218,6 +1224,8 @@ def process_orbit_cog(
                 country_geom_4326=country_geom,
                 dem_manager=dem_mgr,
                 overwrite=overwrite,
+                target_epsg=target_epsg,
+                apply_gamma0_norm=apply_gamma0_norm,
             )
         else:
             calibrated_files = run_calibration_stage(track_name, found_safes, work_dir)

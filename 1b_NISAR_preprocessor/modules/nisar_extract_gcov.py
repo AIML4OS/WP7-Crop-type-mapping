@@ -69,9 +69,11 @@ class DownloadAndExtractGCOV:
         self.password = password
         self.keep_intermediate_h5 = keep_intermediate_h5
         self.border_trim_pixels = int(border_trim_pixels)
+        self._last_pol_pair = "HHHH/HVHV"
+        self._last_proj_wkt = None
 
     @staticmethod
-    def _detaper_range_edges(arr: np.ndarray, W: int = 265, min_gain: float = 0.015) -> np.ndarray:
+    def _detaper_range_edges(arr: np.ndarray, W: int = 265, min_gain: float = 0.15) -> np.ndarray:
         """
         Eliminates cross-track (range) antenna pattern roll-off at the West and East swath edges
         using 2D along-track adaptive monotonic de-tapering before polarimetric ratio calculation.
@@ -174,7 +176,16 @@ class DownloadAndExtractGCOV:
 
         return np.clip(out, 0.0, 10.0)
 
-    def _save_geotiff(self, array: np.ndarray, output_path: Path, x_coords: np.ndarray, y_coords: np.ndarray, epsg: int):
+    def _save_geotiff(
+        self,
+        array: np.ndarray,
+        output_path: Path,
+        x_coords: np.ndarray,
+        y_coords: np.ndarray,
+        epsg: Optional[int],
+        proj_wkt: Optional[str] = None,
+        pol_pair: Optional[str] = None,
+    ):
         rows, cols = array.shape
         x_res = (x_coords[-1] - x_coords[0]) / max(len(x_coords) - 1, 1)
         y_res = (y_coords[-1] - y_coords[0]) / max(len(y_coords) - 1, 1)
@@ -204,10 +215,19 @@ class DownloadAndExtractGCOV:
         )
         ds.SetGeoTransform((float(top_left_x), float(x_res), 0.0, float(top_left_y), 0.0, float(y_res)))
 
-        srs = osr.SpatialReference()
-        srs.ImportFromEPSG(int(epsg))
-        srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-        ds.SetProjection(srs.ExportToWkt())
+        if epsg is not None:
+            srs = osr.SpatialReference()
+            srs.ImportFromEPSG(int(epsg))
+            srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+            ds.SetProjection(srs.ExportToWkt())
+        elif proj_wkt:
+            ds.SetProjection(proj_wkt)
+        else:
+            ds = None
+            raise ValueError(f"Cannot write {output_path.name}: neither EPSG code nor WKT projection available.")
+
+        if pol_pair:
+            ds.SetMetadataItem("POLARISATION_PAIR", pol_pair)
 
         band = ds.GetRasterBand(1)
         band.WriteArray(array)
@@ -244,14 +264,17 @@ class DownloadAndExtractGCOV:
                 "--connect-timeout", "30",
                 "--max-time", "1200",
             ]
+            stdin_cfg = None
             if cookie_jar and Path(cookie_jar).exists():
                 cmd.extend(["-b", str(cookie_jar)])
             elif self.token:
-                cmd.extend(["-H", f"Authorization: Bearer {self.token}"])
+                # Pass bearer token via curl stdin config (-K -) to avoid exposing secrets in process argv
+                cmd.extend(["-K", "-"])
+                stdin_cfg = f'header = "Authorization: Bearer {self.token}"\n'
 
             cmd.extend([url, "-o", str(temp_part)])
 
-            res = subprocess.run(cmd, capture_output=True, text=True)
+            res = subprocess.run(cmd, input=stdin_cfg, capture_output=True, text=True)
             if res.returncode != 0:
                 logging.warning(f"curl download failed for {dest_path.name}: {res.stderr.strip()}; attempting fallback...")
                 if temp_part.exists():
@@ -454,6 +477,7 @@ class DownloadAndExtractGCOV:
                             except Exception:
                                 pass
 
+                # Match strictly real diagonal backscatter pairs (never off-diagonal complex HHHV/VVVH)
                 channel_pairs = [
                     ("HHHH", "HVHV"),
                     ("VVVV", "VHVH"),
@@ -463,16 +487,20 @@ class DownloadAndExtractGCOV:
                 hh_name, hv_name = None, None
                 for c1, c2 in channel_pairs:
                     if c1 in grid_group and c2 in grid_group:
+                        ds1 = grid_group[c1]
+                        ds2 = grid_group[c2]
+                        if np.issubdtype(ds1.dtype, np.complexfloating) or np.issubdtype(ds2.dtype, np.complexfloating):
+                            continue
                         hh_name, hv_name = c1, c2
                         break
                 if hh_name is None or hv_name is None:
-                    keys = list(grid_group.keys())
-                    hh_cand = [k for k in keys if "HH" in k.upper()]
-                    hv_cand = [k for k in keys if "HV" in k.upper() or "VH" in k.upper()]
-                    if hh_cand and hv_cand:
-                        hh_name, hv_name = hh_cand[0], hv_cand[0]
-                    else:
-                        raise KeyError(f"Could not find dual-pol channels in {h5_path.name}: {keys}")
+                    raise KeyError(
+                        f"Could not find real diagonal dual-pol channels (HHHH/HVHV or VVVV/VHVH) in {h5_path.name}: {list(grid_group.keys())}"
+                    )
+                if hh_name.startswith("VV"):
+                    logging.warning(f"NISAR granule {h5_path.name} uses {hh_name}/{hv_name} instead of HHHH/HVHV; tagging POLARISATION_PAIR metadata.")
+                self._last_pol_pair = f"{hh_name}/{hv_name}"
+                self._last_proj_wkt = None
 
                 raw_hh = grid_group[hh_name][:].astype(np.float32)
                 raw_hv = grid_group[hv_name][:].astype(np.float32)
@@ -481,6 +509,7 @@ class DownloadAndExtractGCOV:
         # GDAL HDF5 Subdataset Fallback
         ds_hh = None
         ds_hv = None
+        matched_pair = "HHHH/HVHV"
         for freq in ["frequencyA", "frequencyB"]:
             for hh_c, hv_c in [("HHHH", "HVHV"), ("VVVV", "VHVH")]:
                 sub_hh = f'HDF5:"{h5_path}"://science/LSAR/GCOV/grids/{freq}/{hh_c}'
@@ -488,12 +517,17 @@ class DownloadAndExtractGCOV:
                 ds_hh = gdal.Open(sub_hh, gdal.GA_ReadOnly)
                 ds_hv = gdal.Open(sub_hv, gdal.GA_ReadOnly)
                 if ds_hh is not None and ds_hv is not None:
+                    matched_pair = f"{hh_c}/{hv_c}"
                     break
             if ds_hh is not None and ds_hv is not None:
                 break
 
         if ds_hh is None or ds_hv is None:
             raise RuntimeError(f"Neither h5py nor GDAL HDF5 driver could open GCOV grids in {h5_path.name}")
+
+        if matched_pair.startswith("VV"):
+            logging.warning(f"NISAR granule {h5_path.name} uses {matched_pair} instead of HHHH/HVHV; tagging POLARISATION_PAIR metadata.")
+        self._last_pol_pair = matched_pair
 
         raw_hh = ds_hh.ReadAsArray().astype(np.float32)
         raw_hv = ds_hv.ReadAsArray().astype(np.float32)
@@ -503,11 +537,20 @@ class DownloadAndExtractGCOV:
         ds_hh = None
         ds_hv = None
 
-        epsg = 3857
+        epsg = None
         if proj_wkt:
             srs = osr.SpatialReference()
             srs.ImportFromWkt(proj_wkt)
-            epsg = int(srs.GetAttrValue("AUTHORITY", 1) or 3857)
+            try:
+                srs.AutoIdentifyEPSG()
+            except Exception:
+                pass
+            auth = srs.GetAttrValue("AUTHORITY", 1)
+            if auth and str(auth).isdigit():
+                epsg = int(auth)
+        self._last_proj_wkt = proj_wkt or None
+        if epsg is None and not self._last_proj_wkt:
+            raise ValueError(f"Could not determine CRS (EPSG or WKT) from {h5_path.name}")
 
         x_coords = gt[0] + (np.arange(cols, dtype=np.float64) + 0.5) * gt[1]
         y_coords = gt[3] + (np.arange(rows, dtype=np.float64) + 0.5) * gt[5]
@@ -588,7 +631,7 @@ class DownloadAndExtractGCOV:
 
                 nan_internal = swath_boundary & (np.isnan(raw_hh) | np.isnan(raw_hv))
                 if np.any(nan_internal) and np.any(valid_signal):
-                    fill_idx = ndimage.distance_transform_edt(nan_internal, return_distances=False, return_indices=True)
+                    fill_idx = ndimage.distance_transform_edt(~valid_signal, return_distances=False, return_indices=True)
                     arr_hh[nan_internal] = arr_hh[tuple(fill_idx)][nan_internal]
                     arr_hv[nan_internal] = arr_hv[tuple(fill_idx)][nan_internal]
             else:
@@ -598,8 +641,8 @@ class DownloadAndExtractGCOV:
             arr_hh = np.clip(np.nan_to_num(arr_hh, nan=0.0, posinf=0.0, neginf=0.0), 0.0, 10.0)
             arr_hv = np.clip(np.nan_to_num(arr_hv, nan=0.0, posinf=0.0, neginf=0.0), 0.0, 10.0)
 
-            arr_hh = self._detaper_range_edges(arr_hh, W=265, min_gain=0.015)
-            arr_hv = self._detaper_range_edges(arr_hv, W=265, min_gain=0.015)
+            arr_hh = self._detaper_range_edges(arr_hh, W=265, min_gain=0.15)
+            arr_hv = self._detaper_range_edges(arr_hv, W=265, min_gain=0.15)
 
             sum_pol = arr_hh + arr_hv
             arr_rvi = np.zeros_like(arr_hh, dtype=np.float32)
@@ -623,7 +666,15 @@ class DownloadAndExtractGCOV:
             out_tifs = []
             for layer_name, layer_arr in layers:
                 out_tif = scene_out_dir / layer_name
-                self._save_geotiff(layer_arr, out_tif, x_coords, y_coords, epsg)
+                self._save_geotiff(
+                    layer_arr,
+                    out_tif,
+                    x_coords,
+                    y_coords,
+                    epsg,
+                    proj_wkt=self._last_proj_wkt,
+                    pol_pair=self._last_pol_pair,
+                )
                 out_tifs.append(out_tif)
 
             if not is_local_archive and not self.keep_intermediate_h5 and h5_path and h5_path.exists():

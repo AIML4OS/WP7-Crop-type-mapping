@@ -27,6 +27,7 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 os.environ.setdefault("OMP_NUM_THREADS", "4")
 
 import argparse
+import copy
 import datetime
 from pathlib import Path
 import subprocess
@@ -42,12 +43,15 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, List, Dict, Tuple, Union
 
-# Add classifier directory and project root to sys.path to allow importing single_file_presto
+# Add classifier directory, toolbox root, and repository root to sys.path
 classifier_dir = str(Path(__file__).resolve().parent)
-project_root = str(Path(__file__).resolve().parent.parent)
-for p in [classifier_dir, project_root]:
+toolbox_root = str(Path(__file__).resolve().parent.parent)
+repo_root = str(Path(__file__).resolve().parent.parent.parent)
+for p in [classifier_dir, toolbox_root, repo_root]:
     if p not in sys.path:
         sys.path.insert(0, p)
+
+from common.europe_config import compute_pixel_area_ha_per_row
 
 import numpy as np
 import pandas as pd
@@ -514,14 +518,18 @@ def compute_dynamic_bayesian_priors(
     class_counts: dict,
     total_samples: int,
     id_to_name: Optional[dict] = None,
-    country: str = ""
+    country: str = "",
+    external_priors: Optional[dict] = None,
 ) -> np.ndarray:
     """
     Computes dynamic Bayesian priors correcting for sqrt class loss weighting:
-      1. Auto-detects area-proportional sampling (max/median >= 5.0, e.g. FR/IE) vs balanced sampling (NL/PT),
-         avoiding double-counting parcel surface area when counts already reflect true acreage.
-      2. Models the true effective training prior P_eff_train(c) ∝ n_c * sqrt(N / (K * n_c)) ∝ sqrt(n_c).
-      3. Applies median-centered power-0.5 smoothing with safe [0.15, 6.0] bounds and strict zeroing for absent classes.
+      1. Uses informative national acreage `external_priors` (e.g. FR/PT/IE priors.json)
+         when >=50% of present classes match by crop name and priors are non-uniform
+         (max/median >= 1.5), avoiding double-counting against uniform capped priors (e.g. NL).
+      2. Otherwise auto-detects area-proportional sampling (max/median >= 5.0) vs balanced
+         sampling multiplied by crop surface area multipliers.
+      3. Models the true effective training prior P_eff_train(c) ∝ n_c * sqrt(N / (K * n_c)) ∝ sqrt(n_c).
+      4. Applies median-centered power-0.5 smoothing with safe [0.15, 6.0] bounds and strict zeroing for absent classes.
     """
     if id_to_name is None:
         id_to_name = {}
@@ -535,22 +543,52 @@ def compute_dynamic_bayesian_priors(
     if not np.any(pos_mask):
         return np.ones(n_classes, dtype=np.float32) / max(n_classes, 1)
 
-    # 1. Estimate true landscape prior P_true without double-counting area on area-proportional datasets
-    pos_counts = counts_arr[pos_mask]
-    is_proportional = (float(np.max(pos_counts)) / max(float(np.median(pos_counts)), 1.0)) >= 5.0
-    if is_proportional:
-        p_true = counts_arr / np.sum(counts_arr)
-    else:
-        area_multipliers = np.array([
-            get_crop_area_multiplier(int(c), id_to_name.get(int(c), ""), expected_classes=n_classes, country=country)
-            for c in classes
-        ], dtype=np.float64)
-        true_area = counts_arr * area_multipliers
-        sum_true_area = float(np.sum(true_area))
-        if sum_true_area > 0:
-            p_true = true_area / sum_true_area
+    # 1. Estimate true landscape prior P_true
+    p_true = None
+    if external_priors and id_to_name:
+        ext_norm = {str(k).strip().lower(): float(v) for k, v in external_priors.items() if v is not None}
+        ext_vals = np.zeros(n_classes, dtype=np.float64)
+        matched_cnt = 0
+        present_cnt = int(np.sum(pos_mask))
+        matched_raw = []
+        for idx, cid in enumerate(classes):
+            if not pos_mask[idx]:
+                continue
+            cname = str(id_to_name.get(int(cid), "")).strip().lower()
+            if cname and cname in ext_norm and ext_norm[cname] > 0:
+                ext_vals[idx] = ext_norm[cname]
+                matched_cnt += 1
+                matched_raw.append(ext_norm[cname])
+        if present_cnt > 0 and matched_cnt >= max(1, math.ceil(0.5 * present_cnt)) and matched_raw:
+            med_ext = float(np.median(matched_raw))
+            max_ext = float(np.max(matched_raw))
+            if med_ext > 0.0 and (max_ext / med_ext) >= 1.5:
+                # Fill any unmatched present class with small epsilon proportional to counts
+                if matched_cnt < present_cnt:
+                    avg_matched = float(np.mean(matched_raw))
+                    for idx in range(n_classes):
+                        if pos_mask[idx] and ext_vals[idx] <= 0.0:
+                            ext_vals[idx] = max(avg_matched * (counts_arr[idx] / max(float(np.mean(counts_arr[pos_mask])), 1.0)), 1e-6)
+                ext_sum = float(np.sum(ext_vals))
+                if ext_sum > 0.0:
+                    p_true = ext_vals / ext_sum
+
+    if p_true is None:
+        pos_counts = counts_arr[pos_mask]
+        is_proportional = (float(np.max(pos_counts)) / max(float(np.median(pos_counts)), 1.0)) >= 5.0
+        if is_proportional:
+            p_true = counts_arr / np.sum(counts_arr)
         else:
-            p_true = pos_mask.astype(np.float64) / float(np.sum(pos_mask))
+            area_multipliers = np.array([
+                get_crop_area_multiplier(int(c), id_to_name.get(int(c), ""), expected_classes=n_classes, country=country)
+                for c in classes
+            ], dtype=np.float64)
+            true_area = counts_arr * area_multipliers
+            sum_true_area = float(np.sum(true_area))
+            if sum_true_area > 0:
+                p_true = true_area / sum_true_area
+            else:
+                p_true = pos_mask.astype(np.float64) / float(np.sum(pos_mask))
 
     # 2. Exact effective training prior injected by square-root class loss weights (n_c * w_c ∝ sqrt(n_c))
     n_present = int(np.sum(pos_mask))
@@ -617,6 +655,29 @@ def _calculate_class_weights(y_data: np.ndarray, all_classes: np.ndarray) -> np.
 # =====================================================================
 
 
+def _safe_nan_stat(arr: np.ndarray, fn, axis: int = 1, fill: float = np.nan) -> np.ndarray:
+    """Computes a numpy NaN-reduction without emitting All-NaN RuntimeWarnings."""
+    if arr.shape[axis] == 0:
+        out_shape = tuple(d for i, d in enumerate(arr.shape) if i != axis)
+        return np.full(out_shape, fill, dtype=np.float32)
+    valid_any = np.any(np.isfinite(arr), axis=axis)
+    out = np.full(valid_any.shape, fill, dtype=np.float32)
+    if np.any(valid_any):
+        sub = arr[valid_any] if axis == 1 else arr[:, valid_any]
+        res = fn(sub, axis=axis)
+        out[valid_any] = res.astype(np.float32)
+    return out
+
+
+def _safe_nanpercentile_axis1(arr: np.ndarray, q: float, fill: float = np.nan) -> np.ndarray:
+    """Computes nanpercentile along axis=1 safely for rows that may be all-NaN."""
+    valid_any = np.any(np.isfinite(arr), axis=1)
+    out = np.full(arr.shape[0], fill, dtype=np.float32)
+    if np.any(valid_any):
+        out[valid_any] = np.nanpercentile(arr[valid_any], q, axis=1).astype(np.float32)
+    return out
+
+
 def compute_vegetation_and_sar_indices(
     s1_means: Optional[np.ndarray],
     s2_means: Optional[np.ndarray],
@@ -627,7 +688,10 @@ def compute_vegetation_and_sar_indices(
     nisar_means: Optional[np.ndarray] = None,
     num_dates_nisar: int = 0,
     nisar_stds: Optional[np.ndarray] = None,
-    nisar_bands_per_date: int = 4
+    nisar_bands_per_date: int = 4,
+    s1_band_descs: Optional[List[str]] = None,
+    s1_doys: Optional[np.ndarray] = None,
+    s2_doys: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, List[str]]:
     """
     Computes physiological red-edge (NDRE1, NDRE2), optical (NDVI, NDWI), polarimetric C-band SAR (RVI, CR),
@@ -657,10 +721,10 @@ def compute_vegetation_and_sar_indices(
             b8a = s2_means[:, base_idx + 6] / 10000.0
             b11 = s2_means[:, base_idx + 7] / 10000.0
 
-            ndre1 = (b6 - b5) / (b6 + b5 + 1e-6)
-            ndre2 = (b7 - b5) / (b7 + b5 + 1e-6)
-            ndvi = (b8a - b4) / (b8a + b4 + 1e-6)
-            ndwi = (b8a - b11) / (b8a + b11 + 1e-6)
+            ndre1 = np.where(np.isfinite(b5) & np.isfinite(b6) & ((np.abs(b6) + np.abs(b5)) > 1e-6), (b6 - b5) / (b6 + b5 + 1e-6), np.nan)
+            ndre2 = np.where(np.isfinite(b5) & np.isfinite(b7) & ((np.abs(b7) + np.abs(b5)) > 1e-6), (b7 - b5) / (b7 + b5 + 1e-6), np.nan)
+            ndvi = np.where(np.isfinite(b4) & np.isfinite(b8a) & ((np.abs(b8a) + np.abs(b4)) > 1e-6), (b8a - b4) / (b8a + b4 + 1e-6), np.nan)
+            ndwi = np.where(np.isfinite(b11) & np.isfinite(b8a) & ((np.abs(b8a) + np.abs(b11)) > 1e-6), (b8a - b11) / (b8a + b11 + 1e-6), np.nan)
 
             ndre1_list.append(ndre1)
             ndre2_list.append(ndre2)
@@ -677,11 +741,16 @@ def compute_vegetation_and_sar_indices(
         ndvi_arr = np.column_stack(ndvi_list)
         ndwi_arr = np.column_stack(ndwi_list)
 
+        ndre1_max = _safe_nan_stat(ndre1_arr, np.nanmax)
+        ndre1_min = _safe_nan_stat(ndre1_arr, np.nanmin)
+        ndvi_max = _safe_nan_stat(ndvi_arr, np.nanmax)
+        ndvi_min = _safe_nan_stat(ndvi_arr, np.nanmin)
+
         s2_temporal_stats = np.column_stack([
-            np.max(ndre1_arr, axis=1), np.min(ndre1_arr, axis=1), np.max(ndre1_arr, axis=1) - np.min(ndre1_arr, axis=1), np.mean(ndre1_arr, axis=1),
-            np.max(ndre2_arr, axis=1), np.mean(ndre2_arr, axis=1),
-            np.max(ndvi_arr, axis=1), np.min(ndvi_arr, axis=1), np.max(ndvi_arr, axis=1) - np.min(ndvi_arr, axis=1), np.mean(ndvi_arr, axis=1),
-            np.max(ndwi_arr, axis=1), np.mean(ndwi_arr, axis=1)
+            ndre1_max, ndre1_min, ndre1_max - ndre1_min, _safe_nan_stat(ndre1_arr, np.nanmean),
+            _safe_nan_stat(ndre2_arr, np.nanmax), _safe_nan_stat(ndre2_arr, np.nanmean),
+            ndvi_max, ndvi_min, ndvi_max - ndvi_min, _safe_nan_stat(ndvi_arr, np.nanmean),
+            _safe_nan_stat(ndwi_arr, np.nanmax), _safe_nan_stat(ndwi_arr, np.nanmean)
         ])
         feat_names.extend([
             "ndre1_max", "ndre1_min", "ndre1_amp", "ndre1_mean",
@@ -693,24 +762,34 @@ def compute_vegetation_and_sar_indices(
 
         # Intra-object optical texture / variance if provided
         if s2_stds is not None and s2_stds.shape[1] >= num_dates_s2 * 9:
-            s2_std_mean = np.mean(s2_stds, axis=1).reshape(-1, 1)
-            s2_std_max = np.max(s2_stds, axis=1).reshape(-1, 1)
-            # Estimate of NDVI intra-parcel variance from red and NIR channels
-            ndvi_intra_std = (np.mean(s2_stds[:, 2::9] + s2_stds[:, 6::9], axis=1) / 10000.0).reshape(-1, 1)
+            s2_std_mean = _safe_nan_stat(s2_stds, np.nanmean).reshape(-1, 1)
+            s2_std_max = _safe_nan_stat(s2_stds, np.nanmax).reshape(-1, 1)
+            ndvi_intra_std = (_safe_nan_stat(s2_stds[:, 2::9] + s2_stds[:, 6::9], np.nanmean) / 10000.0).reshape(-1, 1)
             feats.append(np.hstack([s2_std_mean, s2_std_max, ndvi_intra_std]))
             feat_names.extend(["s2_intra_std_mean", "s2_intra_std_max", "ndvi_intra_std"])
 
     if s1_means is not None and num_dates_s1 > 0:
+        vh_idx = list(range(num_dates_s1))
+        vv_idx = list(range(num_dates_s1, 2 * num_dates_s1))
+        if s1_band_descs is not None and len(s1_band_descs) >= 2 * num_dates_s1:
+            desc_vh = [i for i, d in enumerate(s1_band_descs) if 'vh' in str(d).lower()]
+            desc_vv = [i for i, d in enumerate(s1_band_descs) if 'vv' in str(d).lower()]
+            if len(desc_vh) == num_dates_s1 and len(desc_vv) == num_dates_s1:
+                vh_idx, vv_idx = desc_vh, desc_vv
+
+        vh_mat = s1_means[:, vh_idx]
+        vv_mat = s1_means[:, vv_idx]
         rvi_list, cr_list = [], []
         for d in range(num_dates_s1):
-            vh_db = s1_means[:, d]
-            vv_db = s1_means[:, num_dates_s1 + d]
+            vh_db = vh_mat[:, d]
+            vv_db = vv_mat[:, d]
+            valid_pair = np.isfinite(vh_db) & np.isfinite(vv_db)
 
-            vh_lin = np.power(10.0, np.clip(vh_db, -35.0, 10.0) / 10.0)
-            vv_lin = np.power(10.0, np.clip(vv_db, -35.0, 10.0) / 10.0)
+            vh_lin = np.power(10.0, np.clip(np.where(valid_pair, vh_db, -20.0), -35.0, 10.0) / 10.0)
+            vv_lin = np.power(10.0, np.clip(np.where(valid_pair, vv_db, -15.0), -35.0, 10.0) / 10.0)
 
-            rvi = (4.0 * vh_lin) / (vv_lin + vh_lin + 1e-6)
-            cr = vh_db - vv_db
+            rvi = np.where(valid_pair, (4.0 * vh_lin) / (vv_lin + vh_lin + 1e-6), np.nan)
+            cr = np.where(valid_pair, vh_db - vv_db, np.nan)
 
             rvi_list.append(rvi)
             cr_list.append(cr)
@@ -721,9 +800,11 @@ def compute_vegetation_and_sar_indices(
         rvi_arr = np.column_stack(rvi_list)
         cr_arr = np.column_stack(cr_list)
 
+        rvi_max = _safe_nan_stat(rvi_arr, np.nanmax)
+        rvi_min = _safe_nan_stat(rvi_arr, np.nanmin)
         s1_temporal_stats = np.column_stack([
-            np.max(rvi_arr, axis=1), np.min(rvi_arr, axis=1), np.max(rvi_arr, axis=1) - np.min(rvi_arr, axis=1), np.mean(rvi_arr, axis=1),
-            np.max(cr_arr, axis=1), np.min(cr_arr, axis=1), np.mean(cr_arr, axis=1)
+            rvi_max, rvi_min, rvi_max - rvi_min, _safe_nan_stat(rvi_arr, np.nanmean),
+            _safe_nan_stat(cr_arr, np.nanmax), _safe_nan_stat(cr_arr, np.nanmin), _safe_nan_stat(cr_arr, np.nanmean)
         ])
         feat_names.extend([
             "rvi_max", "rvi_min", "rvi_amp", "rvi_mean",
@@ -731,21 +812,28 @@ def compute_vegetation_and_sar_indices(
         ])
         feats.append(np.hstack([rvi_arr, cr_arr, s1_temporal_stats]))
 
-        # Physical SAR phenological dynamics: Delta-VH Spring vs Summer rate-of-change
+        # Physical SAR phenological dynamics: calendar Spring (DOY 90-150) vs Summer (DOY 165-230) rate-of-change
         if num_dates_s1 >= 4:
             spring_d = max(0, min(int(num_dates_s1 * 0.25), num_dates_s1 - 1))
             summer_d = max(0, min(int(num_dates_s1 * 0.60), num_dates_s1 - 1))
-            delta_vh = (s1_means[:, summer_d] - s1_means[:, spring_d]).reshape(-1, 1)
-            delta_vv = (s1_means[:, summer_d + num_dates_s1] - s1_means[:, spring_d + num_dates_s1]).reshape(-1, 1)
-            vh_amp = (np.max(s1_means[:, :num_dates_s1], axis=1) - np.min(s1_means[:, :num_dates_s1], axis=1)).reshape(-1, 1)
+            if s1_doys is not None and len(s1_doys) == num_dates_s1:
+                s1_doys_mod = np.mod(np.asarray(s1_doys, dtype=np.float64), 366.0)
+                spring_cand = np.where((s1_doys_mod >= 90.0) & (s1_doys_mod <= 150.0))[0]
+                summer_cand = np.where((s1_doys_mod >= 165.0) & (s1_doys_mod <= 230.0))[0]
+                if len(spring_cand) > 0 and len(summer_cand) > 0:
+                    spring_d = int(spring_cand[np.argmin(np.abs(s1_doys_mod[spring_cand] - 120.0))])
+                    summer_d = int(summer_cand[np.argmin(np.abs(s1_doys_mod[summer_cand] - 200.0))])
+            delta_vh = (vh_mat[:, summer_d] - vh_mat[:, spring_d]).reshape(-1, 1)
+            delta_vv = (vv_mat[:, summer_d] - vv_mat[:, spring_d]).reshape(-1, 1)
+            vh_amp = (_safe_nan_stat(vh_mat, np.nanmax) - _safe_nan_stat(vh_mat, np.nanmin)).reshape(-1, 1)
             feats.append(np.hstack([delta_vh, delta_vv, vh_amp]))
             feat_names.extend(["s1_delta_vh_spring_summer", "s1_delta_vv_spring_summer", "s1_vh_temporal_amp"])
 
         # Intra-object SAR texture / relative standard deviation
         if s1_stds is not None and s1_stds.shape[1] >= num_dates_s1 * 2:
-            vh_intra_std_mean = np.mean(s1_stds[:, :num_dates_s1], axis=1).reshape(-1, 1)
-            vv_intra_std_mean = np.mean(s1_stds[:, num_dates_s1:num_dates_s1 * 2], axis=1).reshape(-1, 1)
-            vh_intra_std_max = np.max(s1_stds[:, :num_dates_s1], axis=1).reshape(-1, 1)
+            vh_intra_std_mean = _safe_nan_stat(s1_stds[:, vh_idx], np.nanmean).reshape(-1, 1)
+            vv_intra_std_mean = _safe_nan_stat(s1_stds[:, vv_idx], np.nanmean).reshape(-1, 1)
+            vh_intra_std_max = _safe_nan_stat(s1_stds[:, vh_idx], np.nanmax).reshape(-1, 1)
             feats.append(np.hstack([vh_intra_std_mean, vv_intra_std_mean, vh_intra_std_max]))
             feat_names.extend(["s1_vh_intra_std_mean", "s1_vv_intra_std_mean", "s1_vh_intra_std_max"])
 
@@ -758,14 +846,15 @@ def compute_vegetation_and_sar_indices(
             hv_db = nisar_means[:, base_idx + 1]
             hh_db_list.append(hh_db)
             hv_db_list.append(hv_db)
+            valid_n = np.isfinite(hh_db) & np.isfinite(hv_db)
 
             if bpd >= 3:
                 rvi_l = nisar_means[:, base_idx + 2]
             else:
-                hh_lin = np.power(10.0, np.clip(hh_db, -35.0, 10.0) / 10.0)
-                hv_lin = np.power(10.0, np.clip(hv_db, -35.0, 10.0) / 10.0)
-                rvi_l = (4.0 * hv_lin) / (hh_lin + hv_lin + 1e-6)
-            cr_l = hv_db - hh_db
+                hh_lin = np.power(10.0, np.clip(np.where(valid_n, hh_db, -15.0), -35.0, 10.0) / 10.0)
+                hv_lin = np.power(10.0, np.clip(np.where(valid_n, hv_db, -20.0), -35.0, 10.0) / 10.0)
+                rvi_l = np.where(valid_n, (4.0 * hv_lin) / (hh_lin + hv_lin + 1e-6), np.nan)
+            cr_l = np.where(valid_n, hv_db - hh_db, np.nan)
             nisar_rvi_list.append(rvi_l)
             nisar_cr_list.append(cr_l)
 
@@ -777,10 +866,11 @@ def compute_vegetation_and_sar_indices(
         hh_db_arr = np.column_stack(hh_db_list)
         hv_db_arr = np.column_stack(hv_db_list)
 
+        n_rvi_max = _safe_nan_stat(nisar_rvi_arr, np.nanmax)
+        n_rvi_min = _safe_nan_stat(nisar_rvi_arr, np.nanmin)
         nisar_temporal_stats = np.column_stack([
-            np.max(nisar_rvi_arr, axis=1), np.min(nisar_rvi_arr, axis=1),
-            np.max(nisar_rvi_arr, axis=1) - np.min(nisar_rvi_arr, axis=1), np.mean(nisar_rvi_arr, axis=1),
-            np.max(nisar_cr_arr, axis=1), np.min(nisar_cr_arr, axis=1), np.mean(nisar_cr_arr, axis=1)
+            n_rvi_max, n_rvi_min, n_rvi_max - n_rvi_min, _safe_nan_stat(nisar_rvi_arr, np.nanmean),
+            _safe_nan_stat(nisar_cr_arr, np.nanmax), _safe_nan_stat(nisar_cr_arr, np.nanmin), _safe_nan_stat(nisar_cr_arr, np.nanmean)
         ])
         feat_names.extend([
             "nisar_rvi_max", "nisar_rvi_min", "nisar_rvi_amp", "nisar_rvi_mean",
@@ -795,39 +885,38 @@ def compute_vegetation_and_sar_indices(
                 summer_d = num_dates_nisar - 1
             delta_hv_l = (hv_db_arr[:, summer_d] - hv_db_arr[:, spring_d]).reshape(-1, 1)
             delta_hh_l = (hh_db_arr[:, summer_d] - hh_db_arr[:, spring_d]).reshape(-1, 1)
-            hv_amp_l = (np.max(hv_db_arr, axis=1) - np.min(hv_db_arr, axis=1)).reshape(-1, 1)
+            hv_amp_l = (_safe_nan_stat(hv_db_arr, np.nanmax) - _safe_nan_stat(hv_db_arr, np.nanmin)).reshape(-1, 1)
             feats.append(np.hstack([delta_hv_l, delta_hh_l, hv_amp_l]))
             feat_names.extend(["nisar_delta_hv_spring_summer", "nisar_delta_hh_spring_summer", "nisar_hv_temporal_amp"])
 
         if nisar_stds is not None and nisar_stds.shape[1] >= num_dates_nisar * bpd:
-            hh_std_mean = np.mean(nisar_stds[:, 0::bpd], axis=1).reshape(-1, 1)
-            hv_std_mean = np.mean(nisar_stds[:, 1::bpd], axis=1).reshape(-1, 1)
+            hh_std_mean = _safe_nan_stat(nisar_stds[:, 0::bpd], np.nanmean).reshape(-1, 1)
+            hv_std_mean = _safe_nan_stat(nisar_stds[:, 1::bpd], np.nanmean).reshape(-1, 1)
             feats.append(np.hstack([hh_std_mean, hv_std_mean]))
             feat_names.extend(["nisar_hh_intra_std_mean", "nisar_hv_intra_std_mean"])
 
         # Dual-frequency L-band (24 cm, NISAR) vs C-band (5.6 cm, Sentinel-1) canopy penetration features
         if s1_means is not None and num_dates_s1 > 0:
-            s1_vh_all = s1_means[:, :num_dates_s1]
-            s1_vv_all = s1_means[:, num_dates_s1:num_dates_s1 * 2]
-            c_vh_mean = np.mean(s1_vh_all, axis=1)
-            c_vv_mean = np.mean(s1_vv_all, axis=1)
-            l_hv_mean = np.mean(hv_db_arr, axis=1)
-            l_hh_mean = np.mean(hh_db_arr, axis=1)
+            s1_vh_all = vh_mat
+            s1_vv_all = vv_mat
+            c_vh_mean = _safe_nan_stat(s1_vh_all, np.nanmean)
+            c_vv_mean = _safe_nan_stat(s1_vv_all, np.nanmean)
+            l_hv_mean = _safe_nan_stat(hv_db_arr, np.nanmean)
+            l_hh_mean = _safe_nan_stat(hh_db_arr, np.nanmean)
             dual_hv_vh = (l_hv_mean - c_vh_mean).reshape(-1, 1)
             dual_hh_vv = (l_hh_mean - c_vv_mean).reshape(-1, 1)
-            dual_rvi_diff = (np.mean(nisar_rvi_arr, axis=1) - np.mean(rvi_arr, axis=1)).reshape(-1, 1)
+            dual_rvi_diff = (_safe_nan_stat(nisar_rvi_arr, np.nanmean) - _safe_nan_stat(rvi_arr, np.nanmean)).reshape(-1, 1)
 
-            # Peak-biomass (90th percentile) and seasonal dynamic range (P90 - P10) dual-frequency ratios
-            c_vh_p90 = np.percentile(s1_vh_all, 90, axis=1)
-            c_vv_p90 = np.percentile(s1_vv_all, 90, axis=1)
-            l_hv_p90 = np.percentile(hv_db_arr, 90, axis=1)
-            l_hh_p90 = np.percentile(hh_db_arr, 90, axis=1)
+            c_vh_p90 = _safe_nanpercentile_axis1(s1_vh_all, 90)
+            c_vv_p90 = _safe_nanpercentile_axis1(s1_vv_all, 90)
+            l_hv_p90 = _safe_nanpercentile_axis1(hv_db_arr, 90)
+            l_hh_p90 = _safe_nanpercentile_axis1(hh_db_arr, 90)
             dual_hv_vh_p90 = (l_hv_p90 - c_vh_p90).reshape(-1, 1)
             dual_hh_vv_p90 = (l_hh_p90 - c_vv_p90).reshape(-1, 1)
-            dual_rvi_p90 = (np.percentile(nisar_rvi_arr, 90, axis=1) - np.percentile(rvi_arr, 90, axis=1)).reshape(-1, 1)
+            dual_rvi_p90 = (_safe_nanpercentile_axis1(nisar_rvi_arr, 90) - _safe_nanpercentile_axis1(rvi_arr, 90)).reshape(-1, 1)
 
-            c_vh_dyn = c_vh_p90 - np.percentile(s1_vh_all, 10, axis=1)
-            l_hv_dyn = l_hv_p90 - np.percentile(hv_db_arr, 10, axis=1)
+            c_vh_dyn = c_vh_p90 - _safe_nanpercentile_axis1(s1_vh_all, 10)
+            l_hv_dyn = l_hv_p90 - _safe_nanpercentile_axis1(hv_db_arr, 10)
             dual_hv_vh_dyn = (l_hv_dyn - c_vh_dyn).reshape(-1, 1)
 
             feats.append(np.hstack([
@@ -846,9 +935,9 @@ def compute_vegetation_and_sar_indices(
 
 def _clean_label_noise(X: np.ndarray, y: np.ndarray, classes: np.ndarray, prune_pct: float = 0.02) -> np.ndarray:
     """
-    Filters out extreme multivariate feature outliers per crop class to sanitize training boundaries.
-    Applies robust median/IQR feature normalization before computing Euclidean distance so high-magnitude
-    optical reflectance bands (0..10000) do not dominate over SAR dB and Presto embeddings.
+    Conservative MAD-based outlier filter per crop class to remove extreme label errors.
+    Skips classes with <50 samples and only prunes points exceeding 5.0 * MAD above
+    the per-class median distance, capped at `prune_pct`.
     """
     keep_mask = np.ones(len(y), dtype=bool)
     pruned_count = 0
@@ -860,17 +949,26 @@ def _clean_label_noise(X: np.ndarray, y: np.ndarray, classes: np.ndarray, prune_
 
     for c in classes:
         idx = np.where(y == c)[0]
-        if len(idx) < 40:
+        if len(idx) < 50:
             continue
         X_c = X_norm[idx]
         centroid = np.median(X_c, axis=0)
         dist = np.linalg.norm(X_c - centroid, axis=1)
-        cutoff = np.percentile(dist, 100.0 * (1.0 - prune_pct))
-        outliers = idx[dist > cutoff]
-        keep_mask[outliers] = False
-        pruned_count += len(outliers)
+        med_d = float(np.median(dist))
+        mad_d = float(np.median(np.abs(dist - med_d)))
+        sigma_rob = max(1.4826 * mad_d, 1e-6)
+        cutoff = med_d + 5.0 * sigma_rob
+        exceed_rel = np.where(dist > cutoff)[0]
+        if len(exceed_rel) > 0:
+            max_prune = max(1, int(len(idx) * prune_pct))
+            if len(exceed_rel) > max_prune:
+                order = np.argsort(-dist[exceed_rel])
+                exceed_rel = exceed_rel[order[:max_prune]]
+            outliers = idx[exceed_rel]
+            keep_mask[outliers] = False
+            pruned_count += len(outliers)
     if pruned_count > 0:
-        print(f"    [LABEL FILTER] Pruned {pruned_count} extreme outlier samples ({prune_pct*100:.1f}% per class) to sanitize boundaries.")
+        print(f"    [LABEL FILTER] Pruned {pruned_count} extreme >5-MAD outlier samples (cap {prune_pct*100:.1f}% per class).")
     return keep_mask
 # 2. UNIFIED MLP + XGBOOST FUSION ENSEMBLE CLASSIFIER
 # =====================================================================
@@ -952,7 +1050,18 @@ def _xgb_predict_proba_calibrated(
 
 class TorchMLPClassifier:
     """PyTorch Deep Neural Network Classifier for Multimodal Crop Classification."""
-    def __init__(self, hidden_layer_sizes=(512, 256, 128), max_iter=200, batch_size=256, lr=0.001, class_weights=None, all_classes=None, temperature: float = 1.2):
+    def __init__(
+        self,
+        hidden_layer_sizes=(512, 256, 128),
+        max_iter=200,
+        batch_size=256,
+        lr=0.001,
+        class_weights=None,
+        all_classes=None,
+        temperature: float = 1.2,
+        random_state: int = 42,
+        early_stopping_patience: int = 20,
+    ):
         self.hidden_layer_sizes = hidden_layer_sizes
         self.max_iter = max_iter
         self.batch_size = batch_size
@@ -960,6 +1069,8 @@ class TorchMLPClassifier:
         self.class_weights = class_weights
         self.all_classes = all_classes
         self.temperature = max(float(temperature), 0.1)
+        self.random_state = int(random_state)
+        self.early_stopping_patience = int(early_stopping_patience)
         self.device = torch.device('cuda' if (HAS_TORCH and torch.cuda.is_available()) else 'cpu')
         self.model = None
         self.le = None
@@ -968,6 +1079,12 @@ class TorchMLPClassifier:
     def fit(self, X, y):
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+        seed = int(getattr(self, 'random_state', 42))
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
 
         self.le = LabelEncoder()
         if self.all_classes is not None:
@@ -1000,12 +1117,38 @@ class TorchMLPClassifier:
             criterion = nn.CrossEntropyLoss()
 
         optimizer = optim.AdamW(self.model.parameters(), lr=self.lr, weight_decay=1e-4)
-        scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=self.max_iter)
+        scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, self.max_iter))
 
-        X_tensor = torch.tensor(X, dtype=torch.float32)
-        y_tensor = torch.tensor(y_enc, dtype=torch.long)
+        # Internal 10% stratified validation split for early stopping when data allows
+        patience = int(getattr(self, 'early_stopping_patience', 20))
+        use_es = False
+        X_tr, y_tr, X_val, y_val = X, y_enc, None, None
+        _, cls_counts = np.unique(y_enc, return_counts=True)
+        if patience > 0 and len(X) >= 100 and len(cls_counts) >= 2 and int(cls_counts.min()) >= 2:
+            try:
+                test_sz = max(int(round(0.10 * len(X))), len(cls_counts))
+                if test_sz < int(0.45 * len(X)):
+                    sss = StratifiedShuffleSplit(n_splits=1, test_size=test_sz, random_state=seed)
+                    tr_i, val_i = next(sss.split(X, y_enc))
+                    X_tr, y_tr = X[tr_i], y_enc[tr_i]
+                    X_val, y_val = X[val_i], y_enc[val_i]
+                    use_es = True
+            except Exception:
+                use_es = False
+
+        X_tensor = torch.tensor(X_tr, dtype=torch.float32)
+        y_tensor = torch.tensor(y_tr, dtype=torch.long)
         dataset = TensorDataset(X_tensor, y_tensor)
-        dataloader = DataLoader(dataset, batch_size=self.batch_size, shuffle=True)
+        dl_gen = torch.Generator()
+        dl_gen.manual_seed(seed)
+        dataloader = DataLoader(dataset, batch_size=self.batch_size, shuffle=True, generator=dl_gen)
+
+        best_val_loss = float('inf')
+        best_state = None
+        no_improve = 0
+        if use_es:
+            X_val_t = torch.tensor(X_val, dtype=torch.float32, device=self.device)
+            y_val_t = torch.tensor(y_val, dtype=torch.long, device=self.device)
 
         self.model.train()
         for epoch in range(self.max_iter):
@@ -1021,6 +1164,24 @@ class TorchMLPClassifier:
                 loss.backward()
                 optimizer.step()
             scheduler.step()
+
+            if use_es:
+                self.model.eval()
+                with torch.no_grad():
+                    val_out = self.model(X_val_t)
+                    val_loss = float(criterion(val_out, y_val_t).item())
+                self.model.train()
+                if np.isfinite(val_loss) and val_loss < best_val_loss - 1e-5:
+                    best_val_loss = val_loss
+                    best_state = copy.deepcopy({k: v.detach().cpu() for k, v in self.model.state_dict().items()})
+                    no_improve = 0
+                else:
+                    no_improve += 1
+                    if no_improve >= patience:
+                        break
+
+        if use_es and best_state is not None:
+            self.model.load_state_dict({k: v.to(self.device) for k, v in best_state.items()})
 
         self.model.eval()
         return self
@@ -1062,8 +1223,9 @@ class TorchMLPClassifier:
 class EnsembleClassifier:
     """
     Unified Fusion Ensemble combining Deep PyTorch MLP and XGBoost GBDT via Soft Voting.
+    Also supports single-branch pure MLP (`xgb_model=None`) or pure XGBoost (`mlp_model=None`).
     """
-    def __init__(self, mlp_model, xgb_model, weight_mlp=0.65, temperature_mlp=None, temperature_xgb=1.0):
+    def __init__(self, mlp_model, xgb_model, weight_mlp=0.65, temperature_mlp=None, temperature_xgb=1.0, all_classes=None):
         self.mlp_model = mlp_model
         self.xgb_model = xgb_model
         self.weight_mlp = float(weight_mlp)
@@ -1075,84 +1237,101 @@ class EnsembleClassifier:
         self.temperature_xgb = max(float(temperature_xgb), 0.1)
         self.auto_calibrated = False
         self.calibration_metrics = {}
-        self.classes_ = None
+        self.classes_ = np.asarray(all_classes) if all_classes is not None else None
         self.xgb_classes_ = None
+        self.le = None
         self.imputer = SimpleImputer(strategy='mean')
 
-    def fit(self, X, y):
+    def fit(self, X, y, sample_weight_classes=None):
         X_sanitized = np.where(np.isfinite(X), X, np.nan)
         X_imputed = self.imputer.fit_transform(X_sanitized)
         X_imputed = np.nan_to_num(X_imputed, nan=0.0, posinf=0.0, neginf=0.0)
 
-        if hasattr(self.mlp_model, 'temperature'):
-            self.mlp_model.temperature = self.temperature_mlp
-
-        print("  [Fusion 1/2] Training PyTorch Deep MLP Model...")
-        self.mlp_model.fit(X_imputed, y)
-        self.classes_ = self.mlp_model.classes_
-
-        print("  [Fusion 2/2] Training XGBoost Gradient Boosted Trees Model...")
-
-        le = getattr(self.mlp_model, 'le', None)
-        if le is None:
+        le = getattr(self.mlp_model, 'le', None) if self.mlp_model is not None else None
+        if self.mlp_model is not None:
+            if hasattr(self.mlp_model, 'temperature'):
+                self.mlp_model.temperature = self.temperature_mlp
+            print("  [Fusion 1/2] Training PyTorch Deep MLP Model...")
+            self.mlp_model.fit(X_imputed, y)
+            self.classes_ = self.mlp_model.classes_
+            le = self.mlp_model.le
+        else:
             le = LabelEncoder()
-            le.fit(y)
+            if self.classes_ is not None and len(self.classes_) > 0:
+                le.fit(self.classes_)
+            else:
+                le.fit(y)
+            self.classes_ = le.classes_
+        self.le = le
         y_enc = le.transform(y)
 
-        self.xgb_classes_ = np.unique(y_enc)
-        xgb_le = LabelEncoder()
-        xgb_le.fit(self.xgb_classes_)
-        y_xgb = xgb_le.transform(y_enc)
+        if self.xgb_model is not None:
+            print("  [Fusion 2/2] Training XGBoost Gradient Boosted Trees Model...")
+            self.xgb_classes_ = np.unique(y_enc)
+            xgb_le = LabelEncoder()
+            xgb_le.fit(self.xgb_classes_)
+            y_xgb = xgb_le.transform(y_enc)
 
-        # Align XGBoost sample weights with MLP square-root class weights so both models share
-        # the exact same training class prior assumed by compute_dynamic_bayesian_priors
-        sample_weight_xgb = None
-        cw = getattr(self.mlp_model, 'class_weights', None)
-        if cw is not None and len(cw) == len(self.classes_):
-            cw_arr = np.asarray(cw, dtype=np.float32)
-            sample_weight_xgb = cw_arr[y_enc]
+            # Align XGBoost sample weights with MLP square-root class weights so both models share
+            # the exact same training class prior assumed by compute_dynamic_bayesian_priors
+            sample_weight_xgb = None
+            cw = getattr(self.mlp_model, 'class_weights', None) if self.mlp_model is not None else sample_weight_classes
+            if cw is not None and len(cw) == len(self.classes_):
+                cw_arr = np.asarray(cw, dtype=np.float32)
+                sample_weight_xgb = cw_arr[y_enc]
 
-        try:
-            if sample_weight_xgb is not None:
-                self.xgb_model.fit(X_imputed, y_xgb, sample_weight=sample_weight_xgb)
-            else:
-                self.xgb_model.fit(X_imputed, y_xgb)
-        except Exception as e:
-            print(f"  [WARNING] XGBoost fitting encountered an error: {e}. Falling back to HistGradientBoostingClassifier...")
-            from sklearn.ensemble import HistGradientBoostingClassifier
-            self.xgb_model = HistGradientBoostingClassifier(
-                max_iter=300,
-                learning_rate=0.08,
-                max_depth=7,
-                random_state=42
-            )
-            if sample_weight_xgb is not None:
-                self.xgb_model.fit(X_imputed, y_xgb, sample_weight=sample_weight_xgb)
-            else:
-                self.xgb_model.fit(X_imputed, y_xgb)
-        print("  [Fusion Complete] Unified MLP + XGBoost Ensemble successfully fitted.")
+            try:
+                if sample_weight_xgb is not None:
+                    self.xgb_model.fit(X_imputed, y_xgb, sample_weight=sample_weight_xgb)
+                else:
+                    self.xgb_model.fit(X_imputed, y_xgb)
+            except Exception as e:
+                print(f"  [WARNING] XGBoost fitting encountered an error: {e}. Falling back to HistGradientBoostingClassifier...")
+                from sklearn.ensemble import HistGradientBoostingClassifier
+                self.xgb_model = HistGradientBoostingClassifier(
+                    max_iter=300,
+                    learning_rate=0.08,
+                    max_depth=7,
+                    random_state=42
+                )
+                if sample_weight_xgb is not None:
+                    self.xgb_model.fit(X_imputed, y_xgb, sample_weight=sample_weight_xgb)
+                else:
+                    self.xgb_model.fit(X_imputed, y_xgb)
+        print("  [Fusion Complete] Ensemble successfully fitted.")
         return self
 
     def predict_proba(self, X):
         X_sanitized = np.where(np.isfinite(X), X, np.nan)
         X_imputed = self.imputer.transform(X_sanitized)
         X_imputed = np.nan_to_num(X_imputed, nan=0.0, posinf=0.0, neginf=0.0)
-        p_mlp = self.mlp_model.predict_proba(X_imputed)
 
-        t_xgb = getattr(self, 'temperature_xgb', 1.0)
-        p_xgb_raw = _xgb_predict_proba_calibrated(
-            self.xgb_model, X_imputed, t_xgb, len(self.xgb_classes_)
-        )
+        has_mlp = self.mlp_model is not None
+        has_xgb = self.xgb_model is not None
+        n_classes = len(self.classes_)
 
-        p_xgb = np.zeros((X.shape[0], len(self.classes_)), dtype=np.float32)
-        p_xgb[:, self.xgb_classes_] = p_xgb_raw
+        p_mlp = self.mlp_model.predict_proba(X_imputed) if has_mlp else None
+        p_xgb = None
+        if has_xgb:
+            t_xgb = getattr(self, 'temperature_xgb', 1.0)
+            p_xgb_raw = _xgb_predict_proba_calibrated(
+                self.xgb_model, X_imputed, t_xgb, len(self.xgb_classes_)
+            )
+            p_xgb = np.zeros((X.shape[0], n_classes), dtype=np.float32)
+            p_xgb[:, self.xgb_classes_] = p_xgb_raw
 
-        return self.weight_mlp * p_mlp + (1.0 - self.weight_mlp) * p_xgb
+        if has_mlp and has_xgb:
+            return self.weight_mlp * p_mlp + (1.0 - self.weight_mlp) * p_xgb
+        elif has_mlp:
+            return p_mlp
+        elif has_xgb:
+            return p_xgb
+        raise RuntimeError("EnsembleClassifier has neither mlp_model nor xgb_model.")
 
     def predict(self, X):
         p = self.predict_proba(X)
         preds_enc = np.argmax(p, axis=1)
-        le = getattr(self.mlp_model, 'le', None)
+        le = getattr(self, 'le', None) or (getattr(self.mlp_model, 'le', None) if self.mlp_model is not None else None)
         if le is not None:
             return le.inverse_transform(preds_enc)
         return self.classes_[preds_enc]
@@ -1261,19 +1440,14 @@ def _calibrate_fusion_ensemble(
     cal_keep = _clean_label_noise(X_cal_tr, y_cal_tr, all_classes, prune_pct=0.02)
     X_cal_tr, y_cal_tr = X_cal_tr[cal_keep], y_cal_tr[cal_keep]
 
-    cal_scaler = StandardScaler()
-    X_cal_tr_s = cal_scaler.fit_transform(X_cal_tr)
-    X_cal_val_s = cal_scaler.transform(X_cal_val)
-
+    # Sanitize non-finite values and impute BEFORE StandardScaler so Inf/NaN never corrupt scaler stats
     cal_imp = SimpleImputer(strategy='mean')
-    X_cal_tr_s = np.nan_to_num(
-        cal_imp.fit_transform(np.where(np.isfinite(X_cal_tr_s), X_cal_tr_s, np.nan)),
-        nan=0.0, posinf=0.0, neginf=0.0
-    )
-    X_cal_val_s = np.nan_to_num(
-        cal_imp.transform(np.where(np.isfinite(X_cal_val_s), X_cal_val_s, np.nan)),
-        nan=0.0, posinf=0.0, neginf=0.0
-    )
+    X_cal_tr_imp = cal_imp.fit_transform(np.where(np.isfinite(X_cal_tr), X_cal_tr, np.nan))
+    X_cal_val_imp = cal_imp.transform(np.where(np.isfinite(X_cal_val), X_cal_val, np.nan))
+
+    cal_scaler = StandardScaler()
+    X_cal_tr_s = np.nan_to_num(cal_scaler.fit_transform(X_cal_tr_imp), nan=0.0, posinf=0.0, neginf=0.0)
+    X_cal_val_s = np.nan_to_num(cal_scaler.transform(X_cal_val_imp), nan=0.0, posinf=0.0, neginf=0.0)
 
     print(f"    Split ({split_mode}): cal_train={len(y_cal_tr)} | cal_val={len(y_cal_val)} samples")
 
@@ -1353,24 +1527,26 @@ def _calibrate_fusion_ensemble(
     mlp_oa = float(accuracy_score(y_cal_val_enc, np.argmax(p_mlp_base, axis=1)) * 100.0)
     xgb_oa = float(accuracy_score(y_cal_val_enc, np.argmax(p_xgb_base, axis=1)) * 100.0)
 
+    val_sample_weights = cal_class_weights[y_cal_val_enc]
+
     # Baseline fixed (0.65, 1.2, 1.0) metrics on cal_val
     p_base = _blend_probs(0.65, 1.2, 1.0)
-    base_ll = float(log_loss(y_cal_val_enc, p_base, labels=class_labels_idx))
+    base_ll = float(log_loss(y_cal_val_enc, p_base, labels=class_labels_idx, sample_weight=val_sample_weights))
     base_preds = np.argmax(p_base, axis=1)
     base_oa = float(accuracy_score(y_cal_val_enc, base_preds) * 100.0)
     base_mf1 = float(f1_score(y_cal_val_enc, base_preds, average='macro', zero_division=0) * 100.0)
     base_ece = float(_compute_ece(p_base, y_cal_val_enc) * 100.0)
 
     # Optimize (w, T_mlp, T_xgb) via L-BFGS-B across two starting points
-    bounds = [(0.15, 0.85), (0.5, 4.0), (0.5, 4.0)]
+    bounds = [(0.15, 0.85), (0.6, 1.8), (0.6, 1.8)]
 
     def _objective(params):
         p = _blend_probs(params[0], params[1], params[2])
-        return float(log_loss(y_cal_val_enc, p, labels=class_labels_idx))
+        return float(log_loss(y_cal_val_enc, p, labels=class_labels_idx, sample_weight=val_sample_weights))
 
     best_params = None
     best_loss = float('inf')
-    for x0 in ([0.65, 1.5, 1.1], [0.50, 2.0, 1.3]):
+    for x0 in ([0.65, 1.2, 1.1], [0.50, 1.4, 1.2]):
         try:
             res = minimize(_objective, x0=x0, bounds=bounds, method='L-BFGS-B')
             cand_loss = float(res.fun)
@@ -1390,7 +1566,7 @@ def _calibrate_fusion_ensemble(
 
     w_opt, tm_opt, tx_opt = best_params
     p_cal = _blend_probs(w_opt, tm_opt, tx_opt)
-    cal_ll = float(log_loss(y_cal_val_enc, p_cal, labels=class_labels_idx))
+    cal_ll = float(log_loss(y_cal_val_enc, p_cal, labels=class_labels_idx, sample_weight=val_sample_weights))
     cal_preds = np.argmax(p_cal, axis=1)
     cal_oa = float(accuracy_score(y_cal_val_enc, cal_preds) * 100.0)
     cal_mf1 = float(f1_score(y_cal_val_enc, cal_preds, average='macro', zero_division=0) * 100.0)
@@ -1442,6 +1618,67 @@ if main_mod:
 # =====================================================================
 
 
+def _aggregate_monthly_for_presto(
+    series_tensor: torch.Tensor,
+    months_tensor: torch.Tensor,
+    doys: Optional[np.ndarray] = None,
+    min_len: int = 12,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[np.ndarray]]:
+    """
+    Compresses dense multi-date satellite series (B, T, C) into sequential monthly
+    composites (B, M, C) while preserving chronological year progression (e.g. Oct..Dec -> Jan..Sep).
+    Returns inputs unchanged if T <= min_len or if months are already unique per timestep.
+    """
+    B, T, C = series_tensor.shape
+    if months_tensor is None or months_tensor.ndim != 1 or len(months_tensor) != T or T <= min_len:
+        return series_tensor, months_tensor, doys
+
+    m_list = [int(m) % 12 for m in months_tensor.detach().cpu().tolist()]
+    groups: List[Tuple[int, List[int]]] = []
+    for t_idx, m_val in enumerate(m_list):
+        if groups and groups[-1][0] == m_val:
+            groups[-1][1].append(t_idx)
+        else:
+            groups.append((m_val, [t_idx]))
+
+    if len(groups) >= T:
+        return series_tensor, months_tensor, doys
+
+    out_chunks = []
+    out_months = []
+    out_doys = []
+    for m_val, idxs in groups:
+        sub = series_tensor[:, idxs, :]  # (B, k, C)
+        valid = torch.isfinite(sub) & (torch.abs(sub) > 1e-8)
+        cnt = valid.sum(dim=1)  # (B, C)
+        summed = torch.where(valid, sub, torch.zeros_like(sub)).sum(dim=1)
+        mean_m = torch.where(cnt > 0, summed / torch.clamp(cnt.to(sub.dtype), min=1.0), torch.zeros_like(summed))
+        out_chunks.append(mean_m.unsqueeze(1))
+        out_months.append(m_val)
+        if doys is not None and len(doys) == T:
+            d_sub = np.asarray(doys[idxs], dtype=np.float64)
+            out_doys.append(float(np.nanmean(d_sub)) if np.any(np.isfinite(d_sub)) else float('nan'))
+
+    series_out = torch.cat(out_chunks, dim=1)
+    months_out = torch.tensor(out_months, dtype=torch.long, device=months_tensor.device)
+    doys_out = np.asarray(out_doys, dtype=np.float32) if out_doys else doys
+    return series_out, months_out, doys_out
+
+
+def _fit_months_length(months_tensor: torch.Tensor, T: int, device) -> torch.Tensor:
+    """Truncates or pads a 1D month tensor to exact length T on the target device."""
+    if months_tensor.ndim == 1:
+        mt = months_tensor.to(device=device, dtype=torch.long)
+        if len(mt) > T:
+            return mt[:T]
+        if len(mt) < T:
+            pad_val = int(mt[-1].item()) if len(mt) > 0 else 0
+            pad = torch.full((T - len(mt),), pad_val, dtype=torch.long, device=device)
+            return torch.cat([mt, pad])
+        return mt
+    return months_tensor.to(device=device, dtype=torch.long)
+
+
 class PrestoMultimodalExtractor:
     """Computes 128-dimensional Presto foundation embeddings for multi-temporal S1 and S2 series, including true joint multimodal fusion."""
     def __init__(self, device: str = "cpu"):
@@ -1468,7 +1705,7 @@ class PrestoMultimodalExtractor:
         cur_max = self.model.encoder.pos_embed.shape[1]
         if seq_len > cur_max:
             pos_dim = self.model.encoder.pos_embed.shape[-1]
-            new_pos = self._presto_mod.get_sinusoid_encoding_table(seq_len + 16, pos_dim).to(self.device)
+            new_pos = self._presto_mod.get_sinusoid_encoding_table(seq_len + 16, pos_dim).unsqueeze(0).to(self.device)
             self.model.encoder.pos_embed = nn.Parameter(new_pos, requires_grad=False)
             self.model.encoder.max_sequence_length = seq_len + 16
 
@@ -1481,23 +1718,47 @@ class PrestoMultimodalExtractor:
         chunk_size: int = 4096,
         s1_doys: Optional[np.ndarray] = None,
         s2_doys: Optional[np.ndarray] = None,
+        s1_months: Optional[torch.Tensor] = None,
+        s2_months: Optional[torch.Tensor] = None,
+        aggregate_monthly: bool = True,
     ) -> np.ndarray:
         """
         Computes true multimodal joint cross-attention embeddings across S1 + S2 simultaneously.
-        Strictly preserves the full dense ~6-day Sentinel-1 dual-pol (VV, VH) radar time series
-        as the primary backbone (T = T_s1) and chronologically interpolates the 14 cloud-free
-        Sentinel-2 DOY composites onto the exact calendar DOYs of the S1 acquisitions.
+        Aggregates dense (>14 step) 6-day stacks into chronological monthly composites when enabled,
+        then interpolates optical observations onto the primary temporal backbone.
         """
+        if batch_s1_vv_vh is None and batch_s2_9bands is None:
+            raise ValueError("At least one modality (S1 or S2) must be present.")
+
+        if aggregate_monthly:
+            if batch_s1_vv_vh is not None and batch_s1_vv_vh.shape[1] > 14:
+                t1_orig = batch_s1_vv_vh.shape[1]
+                m_s1 = s1_months if (s1_months is not None and len(s1_months) == t1_orig) else (months_tensor if len(months_tensor) == t1_orig else None)
+                if m_s1 is not None:
+                    batch_s1_vv_vh, m_s1_agg, s1_doys_agg = _aggregate_monthly_for_presto(batch_s1_vv_vh, m_s1, doys=s1_doys, min_len=14)
+                    if s1_doys_agg is not None:
+                        s1_doys = s1_doys_agg
+                    s1_months = m_s1_agg
+                    if len(months_tensor) == t1_orig:
+                        months_tensor = m_s1_agg
+            if batch_s2_9bands is not None and batch_s2_9bands.shape[1] > 14:
+                t2_orig = batch_s2_9bands.shape[1]
+                m_s2 = s2_months if (s2_months is not None and len(s2_months) == t2_orig) else (months_tensor if len(months_tensor) == t2_orig else None)
+                if m_s2 is not None:
+                    batch_s2_9bands, m_s2_agg, s2_doys_agg = _aggregate_monthly_for_presto(batch_s2_9bands, m_s2, doys=s2_doys, min_len=14)
+                    if s2_doys_agg is not None:
+                        s2_doys = s2_doys_agg
+                    s2_months = m_s2_agg
+                    if batch_s1_vv_vh is None or batch_s2_9bands.shape[1] > batch_s1_vv_vh.shape[1]:
+                        months_tensor = m_s2_agg
+
         if batch_s1_vv_vh is not None and batch_s2_9bands is not None:
             B = batch_s1_vv_vh.shape[0]
-            # Always preserve the full dense Sentinel-1 time series as the master temporal grid
-            T = batch_s1_vv_vh.shape[1] if batch_s1_vv_vh.shape[1] >= batch_s2_9bands.shape[1] else max(batch_s1_vv_vh.shape[1], batch_s2_9bands.shape[1])
+            T = max(batch_s1_vv_vh.shape[1], batch_s2_9bands.shape[1])
         elif batch_s1_vv_vh is not None:
             B, T, _ = batch_s1_vv_vh.shape
-        elif batch_s2_9bands is not None:
-            B, T, _ = batch_s2_9bands.shape
         else:
-            raise ValueError("At least one modality (S1 or S2) must be present.")
+            B, T, _ = batch_s2_9bands.shape
 
         if B > chunk_size:
             out_list = []
@@ -1508,7 +1769,8 @@ class PrestoMultimodalExtractor:
                 ll_sub = batch_latlons[i:end_i]
                 out_chunk = self.get_joint_embeddings(
                     s1_sub, s2_sub, ll_sub, months_tensor,
-                    chunk_size=chunk_size, s1_doys=s1_doys, s2_doys=s2_doys
+                    chunk_size=chunk_size, s1_doys=s1_doys, s2_doys=s2_doys,
+                    s1_months=s1_months, s2_months=s2_months, aggregate_monthly=False
                 )
                 out_list.append(out_chunk)
             return np.concatenate(out_list, axis=0)
@@ -1519,23 +1781,34 @@ class PrestoMultimodalExtractor:
 
         if batch_s1_vv_vh is not None:
             s1_dev = batch_s1_vv_vh.to(self.device)
-            s1_t = s1_dev.shape[1]
+            s1_fin = torch.isfinite(s1_dev)
+            s1_dev_clean = torch.nan_to_num(s1_dev, nan=0.0, posinf=0.0, neginf=0.0)
+            s1_t = s1_dev_clean.shape[1]
             if s1_t == T:
-                s1_aligned = s1_dev
+                s1_aligned = s1_dev_clean
+                s1_obs_t = torch.all(s1_fin, dim=2)
             elif s1_t > 1 and T > 1:
                 s1_aligned = torch.nn.functional.interpolate(
-                    s1_dev.permute(0, 2, 1), size=T, mode='linear', align_corners=True
+                    s1_dev_clean.permute(0, 2, 1), size=T, mode='linear', align_corners=True
                 ).permute(0, 2, 1)
+                s1_obs_t = torch.nn.functional.interpolate(
+                    torch.all(s1_fin, dim=2).unsqueeze(1).float(), size=T, mode='nearest'
+                ).squeeze(1) > 0.5
             else:
-                s1_aligned = s1_dev[:, :min(T, s1_t), :]
+                s1_aligned = s1_dev_clean[:, :min(T, s1_t), :]
+                s1_obs_t = torch.all(s1_fin[:, :min(T, s1_t), :], dim=2)
             t_s1 = s1_aligned.shape[1]
             x[:, :t_s1, 0] = s1_aligned[:, :t_s1, 0]
             x[:, :t_s1, 1] = s1_aligned[:, :t_s1, 1]
-            mask[:, :t_s1, 0:2] = 0.0
+            obs_s1_mask = torch.where(s1_obs_t[:, :t_s1], 0.0, 1.0)
+            mask[:, :t_s1, 0] = obs_s1_mask
+            mask[:, :t_s1, 1] = obs_s1_mask
 
         if batch_s2_9bands is not None:
             s2_dev = batch_s2_9bands.to(self.device)
-            s2_t = s2_dev.shape[1]
+            s2_fin = torch.all(torch.isfinite(s2_dev), dim=2) & torch.any(torch.abs(torch.nan_to_num(s2_dev, nan=0.0)) > 1e-8, dim=2)
+            s2_dev_clean = torch.nan_to_num(s2_dev, nan=0.0, posinf=0.0, neginf=0.0)
+            s2_t = s2_dev_clean.shape[1]
             s2_valid_time_mask = None
             if (
                 s1_doys is not None
@@ -1544,10 +1817,8 @@ class PrestoMultimodalExtractor:
                 and len(s2_doys) == s2_t
                 and s2_t >= 2
             ):
-                # Chronological DOY interpolation of 14 S2 dates onto the full dense ~6-day S1 timeline
                 s1_d_arr = np.asarray(s1_doys, dtype=np.float32)
                 s2_d_arr = np.asarray(s2_doys, dtype=np.float32)
-                # Ensure strictly increasing s2_d_arr for searchsorted
                 if np.all(np.diff(s2_d_arr) > 0):
                     idx_right = np.clip(np.searchsorted(s2_d_arr, s1_d_arr, side='right'), 1, s2_t - 1)
                     idx_left = idx_right - 1
@@ -1559,24 +1830,31 @@ class PrestoMultimodalExtractor:
                     idx_r_t = torch.as_tensor(idx_right, dtype=torch.long, device=self.device)
                     alpha_t = torch.as_tensor(alpha, dtype=torch.float32, device=self.device).view(1, T, 1)
 
-                    s2_aligned = (1.0 - alpha_t) * s2_dev[:, idx_l_t, :] + alpha_t * s2_dev[:, idx_r_t, :]
-                    # Mark S2 optical tokens as observed within +/-25 days of the optical DOY window;
-                    # mask out deep-winter S1 dates where only SAR was acquired
+                    s2_aligned = (1.0 - alpha_t) * s2_dev_clean[:, idx_l_t, :] + alpha_t * s2_dev_clean[:, idx_r_t, :]
+                    s2_obs_pix = s2_fin[:, idx_l_t] & s2_fin[:, idx_r_t]
                     in_opt_window = (s1_d_arr >= (s2_d_arr[0] - 25.0)) & (s1_d_arr <= (s2_d_arr[-1] + 25.0))
                     if np.any(in_opt_window):
                         s2_valid_time_mask = torch.as_tensor(in_opt_window, dtype=torch.bool, device=self.device)
                 else:
                     s2_aligned = torch.nn.functional.interpolate(
-                        s2_dev.permute(0, 2, 1), size=T, mode='linear', align_corners=True
+                        s2_dev_clean.permute(0, 2, 1), size=T, mode='linear', align_corners=True
                     ).permute(0, 2, 1)
+                    s2_obs_pix = torch.nn.functional.interpolate(
+                        s2_fin.unsqueeze(1).float(), size=T, mode='nearest'
+                    ).squeeze(1) > 0.5
             elif s2_t == T:
-                s2_aligned = s2_dev
+                s2_aligned = s2_dev_clean
+                s2_obs_pix = s2_fin
             elif s2_t > 1 and T > 1:
                 s2_aligned = torch.nn.functional.interpolate(
-                    s2_dev.permute(0, 2, 1), size=T, mode='linear', align_corners=True
+                    s2_dev_clean.permute(0, 2, 1), size=T, mode='linear', align_corners=True
                 ).permute(0, 2, 1)
+                s2_obs_pix = torch.nn.functional.interpolate(
+                    s2_fin.unsqueeze(1).float(), size=T, mode='nearest'
+                ).squeeze(1) > 0.5
             else:
-                s2_aligned = s2_dev[:, :min(T, s2_t), :]
+                s2_aligned = s2_dev_clean[:, :min(T, s2_t), :]
+                s2_obs_pix = s2_fin[:, :min(T, s2_t)]
 
             t_s2 = s2_aligned.shape[1]
             b2 = s2_aligned[:, :t_s2, 0]
@@ -1602,23 +1880,19 @@ class PrestoMultimodalExtractor:
             x[:, :t_s2, 16] = ndvi
 
             opt_channels = [2, 3, 4, 5, 6, 7, 9, 10, 11, 16]
+            eff_obs = s2_obs_pix[:, :t_s2]
             if s2_valid_time_mask is not None:
-                valid_t_idx = torch.where(s2_valid_time_mask)[0]
-                for c_idx in opt_channels:
-                    mask[:, valid_t_idx, c_idx] = 0.0
-            else:
-                mask[:, :t_s2, opt_channels] = 0.0
+                eff_obs = eff_obs & s2_valid_time_mask[:t_s2].unsqueeze(0)
+            opt_mask_val = torch.where(eff_obs, 0.0, 1.0)
+            for c_idx in opt_channels:
+                mask[:, :t_s2, c_idx] = opt_mask_val
 
         dw = torch.ones(B, T, dtype=torch.long, device=self.device) * 9
         if months_tensor.ndim == 1:
-            if len(months_tensor) >= T:
-                m_slice = months_tensor[:T]
-            else:
-                pad = torch.zeros(T - len(months_tensor), dtype=torch.long, device=self.device)
-                m_slice = torch.cat([months_tensor, pad])
+            m_slice = _fit_months_length(months_tensor, T, self.device)
             month = m_slice.unsqueeze(0).expand(B, -1)
         else:
-            month = months_tensor
+            month = months_tensor.to(self.device)
 
         with torch.no_grad():
             features = self.model.encoder(
@@ -1631,26 +1905,35 @@ class PrestoMultimodalExtractor:
             )
         return features.cpu().numpy()
 
-    def get_s1_embeddings(self, batch_s1_vv_vh: torch.Tensor, batch_latlons: torch.Tensor, months_tensor: torch.Tensor, chunk_size: int = 4096) -> np.ndarray:
+    def get_s1_embeddings(self, batch_s1_vv_vh: torch.Tensor, batch_latlons: torch.Tensor, months_tensor: torch.Tensor, chunk_size: int = 4096, aggregate_monthly: bool = True) -> np.ndarray:
+        if aggregate_monthly and batch_s1_vv_vh.shape[1] > 14 and len(months_tensor) == batch_s1_vv_vh.shape[1]:
+            batch_s1_vv_vh, months_tensor, _ = _aggregate_monthly_for_presto(batch_s1_vv_vh, months_tensor, min_len=14)
         B, T, _ = batch_s1_vv_vh.shape
         if B > chunk_size:
             out_list = []
             for i in range(0, B, chunk_size):
                 end_i = min(i + chunk_size, B)
-                out_chunk = self.get_s1_embeddings(batch_s1_vv_vh[i:end_i], batch_latlons[i:end_i], months_tensor, chunk_size=chunk_size)
+                out_chunk = self.get_s1_embeddings(batch_s1_vv_vh[i:end_i], batch_latlons[i:end_i], months_tensor, chunk_size=chunk_size, aggregate_monthly=False)
                 out_list.append(out_chunk)
             return np.concatenate(out_list, axis=0)
 
         self._ensure_sequence_length(T)
+        s1_dev = batch_s1_vv_vh.to(self.device)
+        s1_fin = torch.all(torch.isfinite(s1_dev), dim=2)
+        s1_clean = torch.nan_to_num(s1_dev, nan=0.0, posinf=0.0, neginf=0.0)
+
         x = torch.zeros(B, T, 17, dtype=torch.float32, device=self.device)
-        x[:, :, 0] = batch_s1_vv_vh[:, :, 0] # VV
-        x[:, :, 1] = batch_s1_vv_vh[:, :, 1] # VH
+        x[:, :, 0] = s1_clean[:, :, 0] # VV
+        x[:, :, 1] = s1_clean[:, :, 1] # VH
 
         mask = torch.ones(B, T, 17, dtype=torch.float32, device=self.device)
-        mask[:, :, 0:2] = 0.0
+        obs_mask = torch.where(s1_fin, 0.0, 1.0)
+        mask[:, :, 0] = obs_mask
+        mask[:, :, 1] = obs_mask
 
         dw = torch.ones(B, T, dtype=torch.long, device=self.device) * 9
-        month = months_tensor.unsqueeze(0).expand(B, -1)
+        m_fit = _fit_months_length(months_tensor, T, self.device)
+        month = m_fit.unsqueeze(0).expand(B, -1)
 
         with torch.no_grad():
             features = self.model.encoder(
@@ -1663,27 +1946,34 @@ class PrestoMultimodalExtractor:
             )
         return features.cpu().numpy()
 
-    def get_s2_embeddings(self, batch_s2_9bands: torch.Tensor, batch_latlons: torch.Tensor, months_tensor: torch.Tensor, chunk_size: int = 4096) -> np.ndarray:
+    def get_s2_embeddings(self, batch_s2_9bands: torch.Tensor, batch_latlons: torch.Tensor, months_tensor: torch.Tensor, chunk_size: int = 4096, aggregate_monthly: bool = True) -> np.ndarray:
+        if aggregate_monthly and batch_s2_9bands.shape[1] > 14 and len(months_tensor) == batch_s2_9bands.shape[1]:
+            batch_s2_9bands, months_tensor, _ = _aggregate_monthly_for_presto(batch_s2_9bands, months_tensor, min_len=14)
         B, T, _ = batch_s2_9bands.shape
         if B > chunk_size:
             out_list = []
             for i in range(0, B, chunk_size):
                 end_i = min(i + chunk_size, B)
-                out_chunk = self.get_s2_embeddings(batch_s2_9bands[i:end_i], batch_latlons[i:end_i], months_tensor, chunk_size=chunk_size)
+                out_chunk = self.get_s2_embeddings(batch_s2_9bands[i:end_i], batch_latlons[i:end_i], months_tensor, chunk_size=chunk_size, aggregate_monthly=False)
                 out_list.append(out_chunk)
             return np.concatenate(out_list, axis=0)
 
+        self._ensure_sequence_length(T)
+        s2_dev = batch_s2_9bands.to(self.device)
+        s2_fin = torch.all(torch.isfinite(s2_dev), dim=2) & torch.any(torch.abs(torch.nan_to_num(s2_dev, nan=0.0)) > 1e-8, dim=2)
+        s2_clean = torch.nan_to_num(s2_dev, nan=0.0, posinf=0.0, neginf=0.0)
+
         x = torch.zeros(B, T, 17, dtype=torch.float32, device=self.device)
 
-        b2 = batch_s2_9bands[:, :, 0]
-        b3 = batch_s2_9bands[:, :, 1]
-        b4 = batch_s2_9bands[:, :, 2]
-        b5 = batch_s2_9bands[:, :, 3]
-        b6 = batch_s2_9bands[:, :, 4]
-        b7 = batch_s2_9bands[:, :, 5]
-        b8a = batch_s2_9bands[:, :, 6]
-        b11 = batch_s2_9bands[:, :, 7]
-        b12 = batch_s2_9bands[:, :, 8]
+        b2 = s2_clean[:, :, 0]
+        b3 = s2_clean[:, :, 1]
+        b4 = s2_clean[:, :, 2]
+        b5 = s2_clean[:, :, 3]
+        b6 = s2_clean[:, :, 4]
+        b7 = s2_clean[:, :, 5]
+        b8a = s2_clean[:, :, 6]
+        b11 = s2_clean[:, :, 7]
+        b12 = s2_clean[:, :, 8]
 
         ndvi = (b8a - b4) / (b8a + b4 + 1e-6)
 
@@ -1699,10 +1989,13 @@ class PrestoMultimodalExtractor:
         x[:, :, 16] = ndvi
 
         mask = torch.ones(B, T, 17, dtype=torch.float32, device=self.device)
-        mask[:, :, [2, 3, 4, 5, 6, 7, 9, 10, 11, 16]] = 0.0
+        opt_mask = torch.where(s2_fin, 0.0, 1.0)
+        for c_idx in [2, 3, 4, 5, 6, 7, 9, 10, 11, 16]:
+            mask[:, :, c_idx] = opt_mask
 
         dw = torch.ones(B, T, dtype=torch.long, device=self.device) * 9
-        month = months_tensor.unsqueeze(0).expand(B, -1)
+        m_fit = _fit_months_length(months_tensor, T, self.device)
+        month = m_fit.unsqueeze(0).expand(B, -1)
 
         with torch.no_grad():
             features = self.model.encoder(
@@ -1719,6 +2012,9 @@ class PrestoMultimodalExtractor:
 # SAM WORKER (MULTIPROCESSING)
 # =====================================================================
 
+_SAM_MODEL_CACHE = {}
+
+
 def sam_worker(tile_info, ras_path, footprint_path, params):
     try:
         import os
@@ -1728,12 +2024,17 @@ def sam_worker(tile_info, ras_path, footprint_path, params):
         import numpy as np
         import torch
         torch.set_num_threads(1)  # Force single thread in worker
-        import cv2
-        cv2.setNumThreads(0)
-        
+        try:
+            import cv2
+            cv2.setNumThreads(0)
+            HAS_CV2 = True
+        except ImportError:
+            cv2 = None
+            HAS_CV2 = False
+
         from samgeo import SamGeo
         from skimage.util import img_as_float
-        from scipy.ndimage import distance_transform_edt
+        from scipy.ndimage import distance_transform_edt, gaussian_filter
         import scipy.ndimage as ndimage
         
         x, y, xsize_valid, ysize_valid, x_start_buf, y_start_buf, xsize_buf, ysize_buf, buffer = tile_info
@@ -1748,16 +2049,18 @@ def sam_worker(tile_info, ras_path, footprint_path, params):
             arr = band.ReadAsArray(x_start_buf, y_start_buf, xsize_buf, ysize_buf)
             if arr is None:
                 print(f"    [Worker x={x}, y={y}] Failed to read band {b}!", flush=True)
+                ds = None
                 return x, y, None, None
             arr = np.nan_to_num(arr)
             img_list.append(arr)
+        ds = None
             
         img = np.dstack(img_list)
         
-        ds_foot = None
         if footprint_path and os.path.exists(footprint_path):
             ds_foot = gdal.Open(footprint_path, gdal.GA_ReadOnly)
             valid_mask_buf = ds_foot.GetRasterBand(1).ReadAsArray(x_start_buf, y_start_buf, xsize_buf, ysize_buf) > 0
+            ds_foot = None
             valid_mask = valid_mask_buf
         else:
             valid_mask = np.sum(np.abs(img), axis=2) > 0
@@ -1766,23 +2069,30 @@ def sam_worker(tile_info, ras_path, footprint_path, params):
             print(f"    [Worker x={x}, y={y}] Tile contains no active pixels.", flush=True)
             return x, y, None, None
             
-        print(f"    [Worker x={x}, y={y}] Loading SAM model...", flush=True)
-        t_model_start = time.time()
-        sam_geo = SamGeo(
-            model_type=params.get('sam_model_type', 'vit_h'),
-            checkpoint=params.get('sam_checkpoint', None),
-            device=params.get('sam_device', 'cuda' if torch.cuda.is_available() else 'cpu'),
-            sam_kwargs={
-                "points_per_side": params.get('points_per_side', 16),
-                "pred_iou_thresh": params.get('pred_iou_thresh', 0.45),
-                "stability_score_thresh": params.get('stability_score_thresh', 0.50),
-                "crop_n_layers": params.get('crop_n_layers', 0),
-                "crop_n_points_downscale_factor": params.get('crop_n_points_downscale_factor', 1),
-                "min_mask_region_area": params.get('min_mask_region_area', 20),
-                "box_nms_thresh": params.get('box_nms_thresh', 0.6)
-            }
-        )
-        print(f"    [Worker x={x}, y={y}] SAM model loaded in {time.time() - t_model_start:.2f}s.", flush=True)
+        m_type = params.get('sam_model_type', 'vit_h')
+        m_ckpt = params.get('sam_checkpoint', None)
+        m_dev = params.get('sam_device', 'cuda' if torch.cuda.is_available() else 'cpu')
+        cache_key = (m_type, m_ckpt, m_dev)
+        sam_geo = _SAM_MODEL_CACHE.get(cache_key)
+        if sam_geo is None:
+            print(f"    [Worker x={x}, y={y}] Loading SAM model...", flush=True)
+            t_model_start = time.time()
+            sam_geo = SamGeo(
+                model_type=m_type,
+                checkpoint=m_ckpt,
+                device=m_dev,
+                sam_kwargs={
+                    "points_per_side": params.get('points_per_side', 16),
+                    "pred_iou_thresh": params.get('pred_iou_thresh', 0.45),
+                    "stability_score_thresh": params.get('stability_score_thresh', 0.50),
+                    "crop_n_layers": params.get('crop_n_layers', 0),
+                    "crop_n_points_downscale_factor": params.get('crop_n_points_downscale_factor', 1),
+                    "min_mask_region_area": params.get('min_mask_region_area', 20),
+                    "box_nms_thresh": params.get('box_nms_thresh', 0.6)
+                }
+            )
+            _SAM_MODEL_CACHE[cache_key] = sam_geo
+            print(f"    [Worker x={x}, y={y}] SAM model loaded in {time.time() - t_model_start:.2f}s.", flush=True)
         
         img_8bit = np.zeros(img.shape, dtype=np.uint8)
         valid_pixels = valid_mask[:, :, np.newaxis]
@@ -1794,14 +2104,15 @@ def sam_worker(tile_info, ras_path, footprint_path, params):
                 img_8bit[valid_pixels] = ((img_clip[valid_pixels] - p2) / (p98 - p2) * 255).astype(np.uint8)
                 
             img_chan = np.ascontiguousarray(img_8bit[:, :, 0])
-            img_smoothed = cv2.bilateralFilter(img_chan, d=9, sigmaColor=12, sigmaSpace=30)
-            img_8bit[:, :, 0] = img_smoothed
-            
-            clahe_limit = params.get('clahe_limit', 0.0)
-            if clahe_limit > 0.0:
-                clahe = cv2.createCLAHE(clipLimit=clahe_limit, tileGridSize=(8,8))
-                img_clahe = clahe.apply(img_8bit[:, :, 0])
-                img_8bit[:, :, 0] = img_clahe
+            if HAS_CV2:
+                img_smoothed = cv2.bilateralFilter(img_chan, d=9, sigmaColor=12, sigmaSpace=30)
+                img_8bit[:, :, 0] = img_smoothed
+                clahe_limit = params.get('clahe_limit', 0.0)
+                if clahe_limit > 0.0:
+                    clahe = cv2.createCLAHE(clipLimit=clahe_limit, tileGridSize=(8, 8))
+                    img_8bit[:, :, 0] = clahe.apply(img_8bit[:, :, 0])
+            else:
+                img_8bit[:, :, 0] = np.clip(gaussian_filter(img_chan.astype(np.float32), sigma=1.2), 0, 255).astype(np.uint8)
                 
         if img_8bit.shape[2] == 1:
             img_rgb = np.repeat(img_8bit, 3, axis=2)
@@ -1908,15 +2219,16 @@ def slic_worker(tile_info, ras_path, footprint_path, params):
                     scaled = np.zeros_like(b_arr, dtype=np.float64)
             else:
                 scaled = np.zeros_like(b_arr, dtype=np.float64)
+            scaled[~valid_mask] = 0.0
             norm_bands.append(scaled.astype(np.float64))
 
         img_norm = np.dstack(norm_bands)
-        tile_size = params.get('tile_size', 2048)
         active_pixels = int(np.sum(valid_mask))
         if active_pixels < 20:
             return x, y, None, None
         pixels_per_segment = params.get('pixels_per_segment', 250.0)
-        n_segments_tile = max(5, int(active_pixels / max(10.0, pixels_per_segment)))
+        total_tile_pixels = int(img_norm.shape[0] * img_norm.shape[1])
+        n_segments_tile = max(5, int(total_tile_pixels / max(10.0, pixels_per_segment)))
         n_segments_tile = min(n_segments_tile, 40000)
 
         # Pass mask=None to avoid scikit-image allocating an (N, N) distance matrix in _get_mask_centroids,
@@ -1937,7 +2249,8 @@ def slic_worker(tile_info, ras_path, footprint_path, params):
         # When enabled, merges adjacent sub-parcel slivers with identical signatures without exceeding max parcel area.
         enable_rag = params.get('enable_rag', False)
         rag_thresh = float(params.get('rag_thresh', 0.02))
-        max_rag_px = int(params.get('max_rag_parcel_ha', 15.0) * 100.0)
+        lat_scale = float(params.get('lat_scale', 1.0))
+        max_rag_px = int(params.get('max_rag_parcel_ha', 15.0) * 100.0 * lat_scale)
         if enable_rag and rag_thresh > 0:
             u_labels, inv = np.unique(segments_buf, return_inverse=True)
             if len(u_labels) > 1:
@@ -2021,6 +2334,7 @@ class ProcessingPipelineS1S2:
         self,
         track: str,
         seg_mode: str = 'slic',
+        classifier_model: str = 'mlpxgb_presto',
         mlp_weight: Union[str, float] = 'auto',
         s1_override: Optional[str] = None,
         s2_override: Optional[str] = None,
@@ -2030,11 +2344,22 @@ class ProcessingPipelineS1S2:
         slic_compactness: float = 0.05,
         slic_rag_thresh: float = 0.02,
         enable_slic_rag: bool = False,
+        spatial_block_km: float = 0.0,
         overwrite: bool = False
     ):
         self.track = track
         self.seg_mode = seg_mode.lower()
-        self.mlp_weight = _parse_mlp_weight(mlp_weight)
+        cls_norm = str(classifier_model or 'mlpxgb_presto').strip().lower()
+        if cls_norm in ('mlpxgb_presto_s1s2', 's1s2'):
+            cls_norm = 'mlpxgb_presto'
+        self.classifier_model = cls_norm
+        self.spatial_block_km = float(spatial_block_km or 0.0)
+        if self.classifier_model == 'mlp':
+            self.mlp_weight = 1.0
+        elif self.classifier_model == 'xgb':
+            self.mlp_weight = 0.0
+        else:
+            self.mlp_weight = _parse_mlp_weight(mlp_weight)
         self.lpis_vector_override = lpis_vector
         self.overwrite = bool(overwrite)
         
@@ -2579,12 +2904,14 @@ class ProcessingPipelineS1S2:
 
     def _create_seasonal_sar_composite(self) -> Path:
         """
-        Creates a high-SNR 1-channel seasonal SAR composite for SLIC superpixel segmentation.
-        Focuses on peak crop growing months (April to August) where canopy structural contrast
-        between agricultural fields is maximal and permanent cadastral boundaries are sharpest.
-        Averages across multi-temporal Sentinel-1 acquisitions to eliminate radar speckle noise.
+        Creates a high-SNR segmentation composite for SLIC/SAM:
+          - When both S2 optical and S1 SAR stacks are available: 3-band multimodal composite
+            [S2_peak_NDVI, S2_summer_NIR_or_RedEdge, S1_VH_temporal_mean_dB] for sharp optical+radar field boundaries.
+          - When only S1 (or S2) is available: 1-band April-August seasonal composite.
         """
-        ref_ras = self.s1_ras if (self.s1_ras and self.s1_ras.exists()) else self.s2_ras
+        has_s1 = bool(self.s1_ras and self.s1_ras.exists())
+        has_s2 = bool(self.s2_ras and self.s2_ras.exists())
+        ref_ras = self.s1_ras if has_s1 else self.s2_ras
         if not ref_ras or not ref_ras.exists():
             raise FileNotFoundError("Neither Sentinel-1 nor Sentinel-2 raster is available for segmentation composite.")
 
@@ -2593,70 +2920,168 @@ class ProcessingPipelineS1S2:
         rows = ds.RasterYSize
 
         composite_tif = self.seg_dir / f"{self.file_prefix}_sar_seasonal_composite.tif"
-        if composite_tif.exists() and composite_tif.stat().st_size > 1024 and not self._is_artifact_stale(composite_tif, [ref_ras], (cols, rows)):
-            ds = None
-            return composite_tif
-        nbands = ds.RasterCount
+        dep_list = [p for p in [self.s1_ras, self.s2_ras] if p and p.exists()]
+        expected_bands = 3 if (has_s1 and has_s2) else 1
+        if (
+            not self.overwrite
+            and composite_tif.exists()
+            and composite_tif.stat().st_size > 1024
+            and not self._is_artifact_stale(composite_tif, dep_list, (cols, rows))
+        ):
+            ds_chk = gdal.Open(str(composite_tif), gdal.GA_ReadOnly)
+            if ds_chk is not None and ds_chk.RasterCount == expected_bands:
+                ds_chk = None
+                ds = None
+                return composite_tif
+            ds_chk = None
+
         gt = ds.GetGeoTransform()
         proj = ds.GetProjection()
-
-        # Identify target bands for seasonal peak growth (April to August)
         target_months = ['apr', 'may', 'jun', 'jul', 'aug']
+
+        ds_s2 = None
+        if has_s1 and has_s2:
+            ds_s2 = self._open_s2_aligned(ds)
+        s2_nbands = ds_s2.RasterCount if ds_s2 else 0
+        s2_ndates = s2_nbands // 9
+        s2_summer_dates = [
+            d for d in range(s2_ndates)
+            if any(m in str(ds_s2.GetRasterBand(d * 9 + 1).GetDescription()).lower() for m in target_months)
+        ] if ds_s2 else []
+        if ds_s2 and not s2_summer_dates and s2_ndates > 0:
+            s2_summer_dates = list(range(s2_ndates))
+        s2_boa_offset = _check_s2_needs_boa_offset_correction(ds_s2) if ds_s2 else False
+
+        nbands = ds.RasterCount
         matched_bands = []
-        if self.s1_ras and ref_ras == self.s1_ras:
+        if has_s1 and ref_ras == self.s1_ras:
             for b in range(1, nbands + 1):
                 desc = str(ds.GetRasterBand(b).GetDescription()).lower()
-                if any(m in desc for m in target_months):
+                if any(m in desc for m in target_months) and ('vh' in desc or nbands <= 4):
                     matched_bands.append(b)
+            if len(matched_bands) < 4:
+                for b in range(1, nbands + 1):
+                    desc = str(ds.GetRasterBand(b).GetDescription()).lower()
+                    if any(m in desc for m in target_months):
+                        matched_bands.append(b)
 
-        if len(matched_bands) >= 4:
-            selected_bands = matched_bands
-            print(f"    [INFO] Generating seasonal SAR composite using {len(selected_bands)} April-August bands...")
-        else:
-            selected_bands = list(range(1, nbands + 1))
-            print(f"    [INFO] Generating temporal SAR composite using all {len(selected_bands)} bands...")
+        selected_bands = matched_bands if len(matched_bands) >= 4 else list(range(1, nbands + 1))
 
-        driver = gdal.GetDriverByName('GTiff')
-        out_ds = driver.Create(
-            str(composite_tif), cols, rows, 1, gdal.GDT_Float32,
-            options=get_gdal_creation_options(predictor=3)
-        )
-        out_ds.SetGeoTransform(gt)
-        out_ds.SetProjection(proj)
-        out_band = out_ds.GetRasterBand(1)
-        out_band.SetNoDataValue(0.0)
-
-        tile_size = 4096
-        for y in range(0, rows, tile_size):
-            for x in range(0, cols, tile_size):
-                xsize = min(tile_size, cols - x)
-                ysize = min(tile_size, rows - y)
-
-                sum_arr = np.zeros((ysize, xsize), dtype=np.float32)
-                cnt_arr = np.zeros((ysize, xsize), dtype=np.int16)
-
-                for b in selected_bands:
-                    band = ds.GetRasterBand(b)
-                    arr = band.ReadAsArray(x, y, xsize, ysize)
-                    if arr is None:
-                        continue
-                    nodata = band.GetNoDataValue()
-                    if nodata is not None:
-                        valid = (arr != nodata) & (~np.isnan(arr)) & (arr != 0)
-                    else:
-                        valid = (~np.isnan(arr)) & (arr != 0)
-                    sum_arr[valid] += arr[valid]
-                    cnt_arr[valid] += 1
-
-                mask = cnt_arr > 0
-                out_block = np.zeros((ysize, xsize), dtype=np.float32)
-                out_block[mask] = sum_arr[mask] / cnt_arr[mask]
-                out_band.WriteArray(out_block, x, y)
-
-        out_ds.FlushCache()
         out_ds = None
-        ds = None
-        print(f"    [OK] Seasonal SAR composite created successfully: {composite_tif.name}")
+        try:
+            driver = gdal.GetDriverByName('GTiff')
+            out_ds = driver.Create(
+                str(composite_tif), cols, rows, expected_bands, gdal.GDT_Float32,
+                options=get_gdal_creation_options(predictor=3)
+            )
+            out_ds.SetGeoTransform(gt)
+            out_ds.SetProjection(proj)
+            for ob in range(1, expected_bands + 1):
+                out_ds.GetRasterBand(ob).SetNoDataValue(0.0)
+
+            tile_size = 2048
+            if expected_bands == 3 and ds_s2 is not None:
+                print(f"    [INFO] Generating 3-band multimodal composite [S2_peak_NDVI, S2_summer_NIR, S1_VH_mean]...")
+                for y in range(0, rows, tile_size):
+                    for x in range(0, cols, tile_size):
+                        xsize = min(tile_size, cols - x)
+                        ysize = min(tile_size, rows - y)
+
+                        peak_ndvi = np.full((ysize, xsize), -1.0, dtype=np.float32)
+                        has_ndvi = np.zeros((ysize, xsize), dtype=bool)
+                        nir_sum = np.zeros((ysize, xsize), dtype=np.float32)
+                        nir_cnt = np.zeros((ysize, xsize), dtype=np.int16)
+
+                        for d in range(s2_ndates):
+                            b4_arr = safe_read_tile(ds_s2, x, y, xsize, ysize, band_idx=d * 9 + 3, dtype=np.float32)
+                            b8a_arr = safe_read_tile(ds_s2, x, y, xsize, ysize, band_idx=d * 9 + 7, dtype=np.float32)
+                            v_opt = (b4_arr > 0) & (b8a_arr > 0)
+                            if s2_boa_offset:
+                                b4_arr = np.where(v_opt, np.maximum(1.0, b4_arr - 1000.0), 0.0)
+                                b8a_arr = np.where(v_opt, np.maximum(1.0, b8a_arr - 1000.0), 0.0)
+                            denom = b8a_arr + b4_arr
+                            ok_ndvi = v_opt & (denom > 1e-3)
+                            ndvi_d = np.where(ok_ndvi, (b8a_arr - b4_arr) / np.maximum(denom, 1e-3), -1.0)
+                            upd = ok_ndvi & (ndvi_d > peak_ndvi)
+                            peak_ndvi[upd] = ndvi_d[upd]
+                            has_ndvi |= ok_ndvi
+                            if d in s2_summer_dates:
+                                nir_sum[v_opt] += (b8a_arr[v_opt] / 10000.0)
+                                nir_cnt[v_opt] += 1
+
+                        b1_out = np.where(has_ndvi, np.clip(peak_ndvi, 0.0, 1.0), 0.0).astype(np.float32)
+                        b2_out = np.where(nir_cnt > 0, nir_sum / np.maximum(nir_cnt, 1), 0.0).astype(np.float32)
+
+                        s1_sum = np.zeros((ysize, xsize), dtype=np.float32)
+                        s1_cnt = np.zeros((ysize, xsize), dtype=np.int16)
+                        for b in selected_bands:
+                            s1_band = ds.GetRasterBand(b)
+                            s1_scale = s1_band.GetScale() if s1_band.DataType == gdal.GDT_Int16 else None
+                            if s1_band.DataType == gdal.GDT_Int16 and (not s1_scale or s1_scale == 0):
+                                s1_scale = 0.01
+                            arr = s1_band.ReadAsArray(x, y, xsize, ysize)
+                            if arr is None:
+                                continue
+                            ndv = s1_band.GetNoDataValue()
+                            if s1_band.DataType == gdal.GDT_Int16:
+                                ndv_use = ndv if ndv is not None else -32768.0
+                                v_s1 = np.isfinite(arr) & (arr != ndv_use)
+                                arr_f = arr.astype(np.float32) * float(s1_scale)
+                            else:
+                                v_s1 = np.isfinite(arr) & (arr != 0.0)
+                                if ndv is not None and np.isfinite(ndv):
+                                    v_s1 &= (arr != ndv)
+                                arr_f = arr.astype(np.float32)
+                            s1_sum[v_s1] += arr_f[v_s1]
+                            s1_cnt[v_s1] += 1
+                        b3_out = np.where(s1_cnt > 0, s1_sum / np.maximum(s1_cnt, 1), 0.0).astype(np.float32)
+
+                        out_ds.GetRasterBand(1).WriteArray(b1_out, x, y)
+                        out_ds.GetRasterBand(2).WriteArray(b2_out, x, y)
+                        out_ds.GetRasterBand(3).WriteArray(b3_out, x, y)
+            else:
+                print(f"    [INFO] Generating 1-band seasonal composite using {len(selected_bands)} bands...")
+                out_band = out_ds.GetRasterBand(1)
+                for y in range(0, rows, tile_size):
+                    for x in range(0, cols, tile_size):
+                        xsize = min(tile_size, cols - x)
+                        ysize = min(tile_size, rows - y)
+
+                        sum_arr = np.zeros((ysize, xsize), dtype=np.float32)
+                        cnt_arr = np.zeros((ysize, xsize), dtype=np.int16)
+
+                        for b in selected_bands:
+                            band = ds.GetRasterBand(b)
+                            b_scale = band.GetScale() if band.DataType == gdal.GDT_Int16 else None
+                            if band.DataType == gdal.GDT_Int16 and (not b_scale or b_scale == 0):
+                                b_scale = 0.01
+                            arr = band.ReadAsArray(x, y, xsize, ysize)
+                            if arr is None:
+                                continue
+                            nodata = band.GetNoDataValue()
+                            if band.DataType == gdal.GDT_Int16:
+                                ndv_use = nodata if nodata is not None else -32768.0
+                                valid = np.isfinite(arr) & (arr != ndv_use)
+                                arr_f = arr.astype(np.float32) * float(b_scale)
+                            else:
+                                valid = np.isfinite(arr) & (arr != 0)
+                                if nodata is not None and np.isfinite(nodata):
+                                    valid &= (arr != nodata)
+                                arr_f = arr.astype(np.float32)
+                            sum_arr[valid] += arr_f[valid]
+                            cnt_arr[valid] += 1
+
+                        mask = cnt_arr > 0
+                        out_block = np.zeros((ysize, xsize), dtype=np.float32)
+                        out_block[mask] = sum_arr[mask] / cnt_arr[mask]
+                        out_band.WriteArray(out_block, x, y)
+
+            out_ds.FlushCache()
+        finally:
+            out_ds = None
+            ds_s2 = None
+            ds = None
+        print(f"    [OK] Segmentation composite created successfully: {composite_tif.name}")
         return composite_tif
 
     # Backward compatibility alias
@@ -2812,20 +3237,37 @@ class ProcessingPipelineS1S2:
 
         print(f"    [TILE STITCHING] Merging {len(remap):,} boundary-fractured segment halves into unified parcels...")
         chunk_sz = 4096
-        remap_keys_set = set(remap.keys())
+        max_remap_key = max(remap.keys())
+        use_dense_lut = max_remap_key <= 50_000_000
+        if use_dense_lut:
+            lut = np.arange(max_remap_key + 1, dtype=np.int32)
+            for old_id, new_id in remap.items():
+                lut[old_id] = new_id
+        else:
+            sorted_old = np.array(sorted(remap.keys()), dtype=np.int64)
+            sorted_new = np.array([remap[int(k)] for k in sorted_old], dtype=np.int32)
+
         for y in range(0, rows, chunk_sz):
             for x in range(0, cols, chunk_sz):
                 xs = min(chunk_sz, cols - x)
                 ys = min(chunk_sz, rows - y)
                 block = seg_band.ReadAsArray(x, y, xs, ys)
-                if block is None:
+                if block is None or not np.any(block > 0):
                     continue
-                u_ids = np.unique(block)
-                intersect_keys = [k for k in u_ids if k in remap_keys_set]
-                if intersect_keys:
-                    for old_id in intersect_keys:
-                        block[block == old_id] = remap[old_id]
-                    seg_band.WriteArray(block, x, y)
+                if use_dense_lut:
+                    cand = (block > 0) & (block <= max_remap_key)
+                    if np.any(cand):
+                        remapped = lut[block[cand]]
+                        if np.any(remapped != block[cand]):
+                            block[cand] = remapped
+                            seg_band.WriteArray(block, x, y)
+                else:
+                    flat = block.ravel()
+                    pos = np.searchsorted(sorted_old, flat)
+                    matched = (pos < len(sorted_old)) & (sorted_old[np.minimum(pos, len(sorted_old) - 1)] == flat)
+                    if np.any(matched):
+                        block.ravel()[matched] = sorted_new[pos[matched]]
+                        seg_band.WriteArray(block, x, y)
 
         seg_band.FlushCache()
         print(f"    [TILE STITCHING COMPLETE] Tile seams successfully stitched.")
@@ -2975,24 +3417,11 @@ class ProcessingPipelineS1S2:
                 print(f"    Loaded {len(gdf)} intersecting parcels. Reprojecting to EPSG:{target_epsg}...")
                 gdf_target = gdf.to_crs(f"EPSG:{target_epsg}")
 
-                fid_col = info.get('fid_column') if isinstance(info, dict) else None
-                if fid_col and fid_col in gdf_target.columns:
-                    id_col = fid_col
-                elif 'id' in gdf_target.columns:
-                    id_col = 'id'
-                elif 'id_0' in gdf_target.columns:
-                    id_col = 'id_0'
-                else:
-                    id_col = None
-
-                if id_col is None:
-                    gdf_target['lpis_id'] = np.arange(1, len(gdf_target) + 1)
-                    id_col = 'lpis_id'
-                else:
-                    gdf_target[id_col] = pd.to_numeric(gdf_target[id_col], errors='coerce').fillna(0).astype(np.int32)
-                    if gdf_target[id_col].sum() == 0 or gdf_target[id_col].nunique() < len(gdf_target):
-                        gdf_target['lpis_id'] = np.arange(1, len(gdf_target) + 1)
-                        id_col = 'lpis_id'
+                # Always assign collision-free sequential 32-bit LPIS parcel IDs (avoids int32 truncation overflow on 64-bit cadastral IDs)
+                if len(gdf_target) >= 2_147_483_647:
+                    print("    [WARNING] LPIS parcel count exceeds int32 range (2.14B); ID wrap may occur.")
+                gdf_target['lpis_id'] = np.arange(1, len(gdf_target) + 1, dtype=np.int32)
+                id_col = 'lpis_id'
 
                 temp_gpkg = self.seg_dir / f"temp_lpis_{self.sanitized_track}.gpkg"
                 gdf_target.geometry = gdf_target.geometry.force_2d()
@@ -3050,29 +3479,33 @@ class ProcessingPipelineS1S2:
         if self.seg_mode == 'sam':
             self._run_python_segmentation_tiled(comp_ras, self.stage1_params, 'python_sam')
         else:
-            # Apply Web Mercator (EPSG:3857) latitude scale correction relative to mid-latitude Europe (50 deg N)
-            # so superpixel physical ground area remains consistent from Mediterranean (37 deg) to Scandinavia (65 deg)
+            # Physical ground area scale factor:
+            # In Web Mercator (EPSG:3857), 1 pixel^2 shrinks by cos^2(phi), so 1 ha requires 100 / cos^2(phi) pixels.
+            # In equal-area EPSG:3035, pixels are true 10m x 10m (lat_scale = 1.0).
             lat_scale = 1.0
             try:
-                y_center = gt[3] + 0.5 * rows * gt[5]
-                if abs(y_center) > 100000.0:  # Projected meters in EPSG:3857
-                    cos2_phi = 1.0 / (math.cosh(y_center / 6378137.0) ** 2)
-                    cos2_ref = math.cos(math.radians(50.0)) ** 2  # ~0.4132
-                    lat_scale = float(np.clip(cos2_ref / max(cos2_phi, 0.05), 0.65, 2.2))
+                is_equal_area = ('3035' in str(proj)) or ('LAEA' in str(proj))
+                is_mercator = ('3857' in str(proj)) or ('Pseudo-Mercator' in str(proj)) or ('Mercator' in str(proj))
+                if is_mercator and not is_equal_area:
+                    y_center = gt[3] + 0.5 * rows * gt[5]
+                    if abs(y_center) > 10000.0:
+                        cos2_phi = 1.0 / (math.cosh(y_center / 6378137.0) ** 2)
+                        lat_scale = float(1.0 / max(cos2_phi, 0.05))
             except Exception:
                 lat_scale = 1.0
-            pixels_per_seg = max(10, int(((self.slic_segment_ha * 10000.0) / 100.0) * lat_scale))
+            pixels_per_seg = max(10, int(round((self.slic_segment_ha * 100.0) * lat_scale)))
             tile_sz = 2048
             buf_sz = 64
             max_tile_pixels = (tile_sz + 2 * buf_sz) ** 2
             n_segments_tile = max(100, int(max_tile_pixels / pixels_per_seg))
             rag_info = f" | RAG Fusion: thresh={self.slic_rag_thresh}" if self.enable_slic_rag else " | RAG Fusion: Disabled"
-            print(f"    [SLIC TUNING] Target parcel size: {self.slic_segment_ha:.2f} ha (~{pixels_per_seg} px) | Compactness: {self.slic_compactness:.2f}{rag_info}")
+            print(f"    [SLIC TUNING] Target parcel size: {self.slic_segment_ha:.2f} ha (~{pixels_per_seg} px, lat_scale={lat_scale:.2f}) | Compactness: {self.slic_compactness:.2f}{rag_info}")
             slic_params = {
                 'tile_size': tile_sz,
                 'buffer': buf_sz,
                 'n_segments': n_segments_tile,
                 'pixels_per_segment': pixels_per_seg,
+                'lat_scale': lat_scale,
                 'compactness': self.slic_compactness,
                 'slic_sigma': 1.5,
                 'min_size_factor': 0.2,
@@ -3106,6 +3539,7 @@ class ProcessingPipelineS1S2:
         buffer = params.get('buffer', 64 if not is_sam else 128)
         global_seg_id = 1
 
+        import multiprocessing as mp
         from concurrent.futures import ProcessPoolExecutor, as_completed
         tile_tasks = []
         for y in range(0, rows, tile_size):
@@ -3135,7 +3569,8 @@ class ProcessingPipelineS1S2:
         print(f"    Total active tiles to process with {method_label}: {total_tasks}")
 
         if is_sam:
-            max_workers = min(8, os.cpu_count() or 4)
+            sam_dev = str(params.get('sam_device', 'cpu')).lower()
+            max_workers = 1 if sam_dev.startswith('cuda') else min(8, os.cpu_count() or 4)
             worker_fn = sam_worker
         else:
             # Parallel multi-core SLIC: use available CPU cores (leaving 2 for system responsiveness)
@@ -3143,7 +3578,8 @@ class ProcessingPipelineS1S2:
             worker_fn = slic_worker
             print(f"    [MULTI-CORE SLIC] Parallelizing across {max_workers} CPU worker processes.")
 
-        with ProcessPoolExecutor(max_workers=max_workers) as executor:
+        mp_ctx = mp.get_context('spawn')
+        with ProcessPoolExecutor(max_workers=max_workers, mp_context=mp_ctx) as executor:
             futures = {
                 executor.submit(worker_fn, task, str(ras_path), str(self.footprint_mask) if self.footprint_mask.exists() else None, params): task
                 for task in tile_tasks
@@ -3219,9 +3655,14 @@ class ProcessingPipelineS1S2:
         crop_col = 'crop_id' if 'crop_id' in gdf.columns else 'code'
         gdf['crop_id'] = gdf[crop_col].astype(int)
 
-        # Assign segment IDs if segmentation raster exists so points inside the same parcel never split across train/control
-        seg_ids = np.arange(len(gdf), dtype=np.int64) + 1_000_000_000
-        if self.seg_tif and self.seg_tif.exists():
+        seg_ids = np.zeros(len(gdf), dtype=np.int64)
+        in_orbit_mask = np.zeros(len(gdf), dtype=bool)
+        xs_proj = np.zeros(len(gdf), dtype=np.float64)
+        ys_proj = np.zeros(len(gdf), dtype=np.float64)
+
+        has_seg_ras = bool(self.seg_tif and self.seg_tif.exists())
+        if has_seg_ras:
+            seg_ds = None
             try:
                 seg_ds = gdal.Open(str(self.seg_tif), gdal.GA_ReadOnly)
                 if seg_ds is not None:
@@ -3235,54 +3676,446 @@ class ProcessingPipelineS1S2:
                         gdf_proj = gdf.to_crs(target_crs) if gdf.crs != target_crs else gdf
                     else:
                         gdf_proj = gdf
-                    xs = gdf_proj.geometry.x.values if hasattr(gdf_proj.geometry, 'x') else gdf_proj.geometry.centroid.x.values
-                    ys = gdf_proj.geometry.y.values if hasattr(gdf_proj.geometry, 'y') else gdf_proj.geometry.centroid.y.values
-                    pxs = (inv_gt[0] + inv_gt[1] * xs + inv_gt[2] * ys).astype(int)
-                    pys = (inv_gt[3] + inv_gt[4] * xs + inv_gt[5] * ys).astype(int)
+                    xs_proj = gdf_proj.geometry.x.values if hasattr(gdf_proj.geometry, 'x') else gdf_proj.geometry.centroid.x.values
+                    ys_proj = gdf_proj.geometry.y.values if hasattr(gdf_proj.geometry, 'y') else gdf_proj.geometry.centroid.y.values
+                    pxs = np.floor(inv_gt[0] + inv_gt[1] * xs_proj + inv_gt[2] * ys_proj).astype(int)
+                    pys = np.floor(inv_gt[3] + inv_gt[4] * xs_proj + inv_gt[5] * ys_proj).astype(int)
                     for i, (px, py) in enumerate(zip(pxs, pys)):
                         if 0 <= px < cols and 0 <= py < rows:
                             arr = seg_band.ReadAsArray(int(px), int(py), 1, 1)
                             if arr is not None and int(arr[0, 0]) > 0:
                                 seg_ids[i] = int(arr[0, 0])
-                    seg_ds = None
+                                in_orbit_mask[i] = True
             except Exception as e:
                 print(f"    [WARNING] Could not group sample split by segment ID: {e}")
+            finally:
+                seg_ds = None
 
-        # Filter to points falling inside active segmented parcels of the current orbit
-        valid_orbit_mask = seg_ids < 1_000_000_000
-        if np.any(valid_orbit_mask):
-            excluded_outside = int(np.sum(~valid_orbit_mask))
-            gdf = gdf[valid_orbit_mask].copy()
-            seg_ids = seg_ids[valid_orbit_mask]
+        if has_seg_ras and np.any(in_orbit_mask):
+            excluded_outside = int(np.sum(~in_orbit_mask))
+            gdf = gdf[in_orbit_mask].copy()
+            seg_ids = seg_ids[in_orbit_mask]
+            xs_proj = xs_proj[in_orbit_mask]
+            ys_proj = ys_proj[in_orbit_mask]
             if excluded_outside > 0:
                 print(f"    Filtered national samples to active orbit footprint: {len(gdf)} inside orbit ({excluded_outside} outside orbit excluded).")
+        else:
+            seg_ids = np.arange(1, len(gdf) + 1, dtype=np.int64)
+            if gdf.crs is not None:
+                gdf_m = gdf.to_crs("EPSG:3035") if str(gdf.crs) != "EPSG:3035" else gdf
+                xs_proj = gdf_m.geometry.x.values if hasattr(gdf_m.geometry, 'x') else gdf_m.geometry.centroid.x.values
+                ys_proj = gdf_m.geometry.y.values if hasattr(gdf_m.geometry, 'y') else gdf_m.geometry.centroid.y.values
 
-        gdf['_seg_group'] = seg_ids
+        # Prevent same-segment cross-class leakage: assign each segment its canonical majority crop_id
+        gdf['_seg_id_real'] = seg_ids
+        if has_seg_ras and len(gdf) > 0:
+            seg_majority = {}
+            multi_cls_segs = 0
+            for sid_val, grp in gdf.groupby('_seg_id_real'):
+                vc = grp['crop_id'].value_counts()
+                if len(vc) > 1:
+                    multi_cls_segs += 1
+                seg_majority[sid_val] = int(vc.index[0])
+            if multi_cls_segs > 0:
+                print(f"    [LEAKAGE GUARD] Canonicalized {multi_cls_segs} multi-point segments to majority crop_id to prevent same-segment ambiguity.")
+                gdf['crop_id'] = gdf['_seg_id_real'].map(seg_majority).astype(int)
+
+        # Optional spatial block grouping (--spatial_block_km)
+        block_km = float(getattr(self, 'spatial_block_km', 0.0) or 0.0)
+        if block_km > 0.0 and len(gdf) > 0:
+            try:
+                gdf_3035 = gdf.to_crs("EPSG:3035") if (gdf.crs is not None) else gdf
+                bx = gdf_3035.geometry.x.values if hasattr(gdf_3035.geometry, 'x') else gdf_3035.geometry.centroid.x.values
+                by = gdf_3035.geometry.y.values if hasattr(gdf_3035.geometry, 'y') else gdf_3035.geometry.centroid.y.values
+            except Exception:
+                bx, by = xs_proj, ys_proj
+            block_m = block_km * 1000.0
+            block_codes = (
+                np.floor(bx / block_m).astype(np.int64) * 1000003
+                + np.floor(by / block_m).astype(np.int64)
+            )
+            seg_to_block = {}
+            for s_v, b_v in zip(gdf['_seg_id_real'].values, block_codes):
+                if s_v not in seg_to_block:
+                    seg_to_block[s_v] = int(b_v)
+            gdf['_split_group'] = gdf['_seg_id_real'].map(seg_to_block).astype(np.int64)
+            print(f"    [SPATIAL BLOCK SPLIT] Grouping by {block_km:.1f} km tiles ({gdf['_split_group'].nunique()} spatial blocks).")
+        else:
+            gdf['_split_group'] = gdf['_seg_id_real']
+
         rng = np.random.RandomState(random_state)
+        use_sgkf = (block_km > 0.0)
+        gdf_train = None
+        gdf_val = None
 
-        train_dfs, val_dfs = [], []
-        for cid, group in gdf.groupby('crop_id'):
-            unique_segs = group['_seg_group'].unique()
-            if len(unique_segs) <= 1:
-                train_dfs.append(group)
-            else:
-                perm_segs = rng.permutation(unique_segs)
-                n_train = max(1, int(round(len(perm_segs) * learn_frac)))
-                if n_train >= len(perm_segs):
-                    n_train = len(perm_segs) - 1
-                train_seg_set = set(perm_segs[:n_train])
-                is_train = group['_seg_group'].isin(train_seg_set)
-                train_dfs.append(group[is_train])
-                val_dfs.append(group[~is_train])
+        if use_sgkf and gdf['_split_group'].nunique() >= 4 and gdf['crop_id'].nunique() >= 2:
+            try:
+                target_val_frac = max(0.05, 1.0 - float(learn_frac))
+                n_splits = max(2, min(10, int(round(1.0 / target_val_frac))))
+                sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+                best_diff = float('inf')
+                best_tr, best_val = None, None
+                for cand_tr, cand_val in sgkf.split(gdf, gdf['crop_id'].values, groups=gdf['_split_group'].values):
+                    if len(cand_tr) == 0 or len(cand_val) == 0:
+                        continue
+                    diff = abs((len(cand_val) / len(gdf)) - target_val_frac)
+                    if diff < best_diff:
+                        best_diff = diff
+                        best_tr, best_val = cand_tr, cand_val
+                if best_tr is not None:
+                    gdf_train = gdf.iloc[best_tr].copy()
+                    gdf_val = gdf.iloc[best_val].copy()
+            except Exception as e:
+                print(f"    [WARNING] Spatial StratifiedGroupKFold failed ({e}), falling back to segment-grouped split.")
 
-        gdf_train = pd.concat(train_dfs).drop(columns=['_seg_group'])
-        gdf_val = pd.concat(val_dfs).drop(columns=['_seg_group']) if val_dfs else gdf_train.iloc[0:0].copy()
+        if gdf_train is None:
+            group_primary_crop = gdf.groupby('_split_group')['crop_id'].agg(lambda s: int(s.value_counts().index[0]))
+            train_groups, val_groups = set(), set()
+            for cid, g_series in group_primary_crop.groupby(group_primary_crop):
+                u_grps = g_series.index.to_numpy()
+                if len(u_grps) <= 1:
+                    train_groups.update(u_grps.tolist())
+                else:
+                    perm = rng.permutation(u_grps)
+                    n_tr = max(1, int(round(len(perm) * learn_frac)))
+                    if n_tr >= len(perm):
+                        n_tr = len(perm) - 1
+                    train_groups.update(perm[:n_tr].tolist())
+                    val_groups.update(perm[n_tr:].tolist())
+            val_groups -= train_groups
+            is_val = gdf['_split_group'].isin(val_groups)
+            gdf_train = gdf[~is_val].copy()
+            gdf_val = gdf[is_val].copy()
+
+        # Hard invariant check: zero segment overlap between learn and control
+        tr_segs = set(gdf_train['_seg_id_real'].tolist())
+        val_overlap = gdf_val['_seg_id_real'].isin(tr_segs)
+        if val_overlap.any():
+            gdf_val = gdf_val[~val_overlap].copy()
+
+        gdf_train['seg_id'] = gdf_train['_seg_id_real'].astype(np.int64)
+        gdf_val['seg_id'] = gdf_val['_seg_id_real'].astype(np.int64)
+        gdf_train = gdf_train.drop(columns=['_seg_id_real', '_split_group'])
+        gdf_val = gdf_val.drop(columns=['_seg_id_real', '_split_group'])
 
         gdf_train.to_file(str(self.learn_shp), engine="pyogrio")
         gdf_val.to_file(str(self.control_shp), engine="pyogrio")
-        print(f"    Split {len(gdf)} points (parcel-grouped) -> {len(gdf_train)} train, {len(gdf_val)} validation.")
+        print(f"    Split {len(gdf)} points (parcel-grouped, 0 segment overlap) -> {len(gdf_train)} train, {len(gdf_val)} validation.")
 
-    # --- Stage 4: Multimodal Feature Extraction ---
+    # --- Shared Extraction Helpers (Stage 4 + Stage 6) ---
+    @staticmethod
+    def _read_raw_tile_band(band, x: int, y: int, xsize: int, ysize: int) -> Optional[np.ndarray]:
+        """Reads a 2D window from a GDAL band with boundary clamping and zero/NaN preservation."""
+        ds_xsize, ds_ysize = band.XSize, band.YSize
+        if x >= ds_xsize or y >= ds_ysize or (x + xsize) <= 0 or (y + ysize) <= 0:
+            return None
+        src_x, src_y = max(0, x), max(0, y)
+        dst_x, dst_y = max(0, -x), max(0, -y)
+        rx = min(xsize - dst_x, ds_xsize - src_x)
+        ry = min(ysize - dst_y, ds_ysize - src_y)
+        if rx <= 0 or ry <= 0:
+            return None
+        arr = band.ReadAsArray(src_x, src_y, rx, ry)
+        if arr is None:
+            return None
+        if rx == xsize and ry == ysize and dst_x == 0 and dst_y == 0:
+            return arr
+        out = np.full((ysize, xsize), np.nan, dtype=np.float32)
+        out[dst_y:dst_y + ry, dst_x:dst_x + rx] = arr.astype(np.float32)
+        return out
+
+    def _collect_modality_meta(self, ds_s1, ds_s2, ds_nisar, device: str) -> dict:
+        nbands_s1 = ds_s1.RasterCount if ds_s1 else 0
+        nbands_s2 = ds_s2.RasterCount if ds_s2 else 0
+        nbands_nisar = ds_nisar.RasterCount if ds_nisar else 0
+        nisar_bpd = 4 if (nbands_nisar > 0 and nbands_nisar % 4 == 0) else (2 if nbands_nisar > 0 else 4)
+        num_dates_s1 = nbands_s1 // 2
+        num_dates_s2 = nbands_s2 // 9
+        num_dates_nisar = nbands_nisar // nisar_bpd if nbands_nisar > 0 else 0
+
+        s1_band_descs = [ds_s1.GetRasterBand(b).GetDescription() for b in range(1, nbands_s1 + 1)] if ds_s1 else []
+        s1_dtypes = [ds_s1.GetRasterBand(b).DataType for b in range(1, nbands_s1 + 1)] if ds_s1 else []
+        s1_scales = [ds_s1.GetRasterBand(b).GetScale() for b in range(1, nbands_s1 + 1)] if ds_s1 else []
+        s1_nodatas = [ds_s1.GetRasterBand(b).GetNoDataValue() for b in range(1, nbands_s1 + 1)] if ds_s1 else []
+        s2_nodatas = [ds_s2.GetRasterBand(b).GetNoDataValue() for b in range(1, nbands_s2 + 1)] if ds_s2 else []
+        nisar_nodatas = [ds_nisar.GetRasterBand(b).GetNoDataValue() for b in range(1, nbands_nisar + 1)] if ds_nisar else []
+
+        months_s1 = [parse_month_from_description(ds_s1.GetRasterBand(b).GetDescription()) for b in range(1, num_dates_s1 + 1)] if ds_s1 else [0]
+        months_s2 = [parse_month_from_description(ds_s2.GetRasterBand(b).GetDescription()) for b in range(1, nbands_s2 + 1, 9)] if ds_s2 else [0]
+        months_nisar = [parse_month_from_description(ds_nisar.GetRasterBand(b).GetDescription()) for b in range(1, nbands_nisar + 1, nisar_bpd)] if ds_nisar else [0]
+        nisar_is_db = ("db" in str(ds_nisar.GetRasterBand(1).GetDescription()).lower()) if (ds_nisar and nbands_nisar > 0) else True
+        needs_s2_boa_offset = _check_s2_needs_boa_offset_correction(ds_s2)
+
+        month_tensor_s1 = torch.tensor(months_s1, dtype=torch.long, device=device)
+        month_tensor_s2 = torch.tensor(months_s2, dtype=torch.long, device=device)
+        month_tensor_nisar = torch.tensor(months_nisar, dtype=torch.long, device=device)
+        month_tensor_joint = torch.tensor(months_s1 if num_dates_s1 >= num_dates_s2 else months_s2, dtype=torch.long, device=device)
+        s1_doys, s2_doys = parse_chronological_doys(ds_s1, num_dates_s1, ds_s2, num_dates_s2)
+
+        return {
+            'nbands_s1': nbands_s1, 'nbands_s2': nbands_s2, 'nbands_nisar': nbands_nisar,
+            'nisar_bpd': nisar_bpd, 'num_dates_s1': num_dates_s1, 'num_dates_s2': num_dates_s2,
+            'num_dates_nisar': num_dates_nisar, 's1_band_descs': s1_band_descs,
+            's1_dtypes': s1_dtypes, 's1_scales': s1_scales, 's1_nodatas': s1_nodatas,
+            's2_nodatas': s2_nodatas, 'nisar_nodatas': nisar_nodatas,
+            'months_s1': months_s1, 'months_s2': months_s2, 'months_nisar': months_nisar,
+            'nisar_is_db': nisar_is_db, 'needs_s2_boa_offset': needs_s2_boa_offset,
+            'month_tensor_s1': month_tensor_s1, 'month_tensor_s2': month_tensor_s2,
+            'month_tensor_nisar': month_tensor_nisar, 'month_tensor_joint': month_tensor_joint,
+            's1_doys': s1_doys, 's2_doys': s2_doys,
+        }
+
+    def _accumulate_tile_stats(
+        self,
+        flat_idx: np.ndarray,
+        minlength: int,
+        x: int,
+        y: int,
+        xsize: int,
+        ysize: int,
+        ds_s1,
+        ds_s2,
+        ds_nisar,
+        meta: dict,
+        s1_sums: Optional[np.ndarray],
+        s1_sq: Optional[np.ndarray],
+        s1_cnt: Optional[np.ndarray],
+        s2_sums: Optional[np.ndarray],
+        s2_sq: Optional[np.ndarray],
+        s2_cnt: Optional[np.ndarray],
+        nisar_sums: Optional[np.ndarray],
+        nisar_sq: Optional[np.ndarray],
+        nisar_cnt: Optional[np.ndarray],
+        active_mask: Optional[np.ndarray] = None,
+    ):
+        """
+        Accumulates exact per-band valid pixel sums, squared sums, and counts using flat object indices [0..minlength-2]
+        (where minlength-1 is reserved as background/ignored). Excludes NoData per band (including Int16 S1 -32768
+        while preserving valid Int16 0.00 dB) so missing dates never bias segment means toward 0.
+        """
+        valid_obj_flat = (flat_idx < (minlength - 1)) if active_mask is None else (active_mask.ravel() & (flat_idx < (minlength - 1)))
+        if not np.any(valid_obj_flat):
+            return
+        n_objs = minlength - 1
+
+        if ds_s1 is not None and s1_sums is not None:
+            for b in range(meta['nbands_s1']):
+                raw_b = self._read_raw_tile_band(ds_s1.GetRasterBand(b + 1), x, y, xsize, ysize)
+                if raw_b is None:
+                    continue
+                ndv = meta['s1_nodatas'][b]
+                if meta['s1_dtypes'][b] == gdal.GDT_Int16:
+                    scale = meta['s1_scales'][b]
+                    scale = float(scale) if (scale is not None and scale != 0) else 0.01
+                    ndv_use = float(ndv) if (ndv is not None and np.isfinite(ndv)) else -32768.0
+                    raw_f = raw_b.astype(np.float32)
+                    v_pix = np.isfinite(raw_f) & (raw_f != ndv_use)
+                    arr_db = raw_f * scale
+                else:
+                    arr_db = raw_b.astype(np.float32)
+                    v_pix = np.isfinite(arr_db) & (arr_db != 0.0)
+                    if ndv is not None and np.isfinite(ndv):
+                        v_pix &= (arr_db != float(ndv))
+
+                m_flat = valid_obj_flat & v_pix.ravel()
+                if not np.any(m_flat):
+                    continue
+                idx_m = flat_idx[m_flat]
+                lin_m = np.power(10.0, np.clip(arr_db.ravel()[m_flat].astype(np.float64), -45.0, 15.0) / 10.0)
+                s1_sums[:, b] += np.bincount(idx_m, weights=lin_m, minlength=n_objs)
+                s1_sq[:, b] += np.bincount(idx_m, weights=lin_m ** 2, minlength=n_objs)
+                s1_cnt[:, b] += np.bincount(idx_m, minlength=n_objs)
+
+        if ds_s2 is not None and s2_sums is not None:
+            for b in range(meta['nbands_s2']):
+                raw_b = self._read_raw_tile_band(ds_s2.GetRasterBand(b + 1), x, y, xsize, ysize)
+                if raw_b is None:
+                    continue
+                arr = raw_b.astype(np.float32)
+                ndv = meta['s2_nodatas'][b]
+                v_pix = np.isfinite(arr) & (arr > 0.0)
+                if ndv is not None and np.isfinite(ndv):
+                    v_pix &= (arr != float(ndv))
+                m_flat = valid_obj_flat & v_pix.ravel()
+                if not np.any(m_flat):
+                    continue
+                idx_m = flat_idx[m_flat]
+                vals_m = arr.ravel()[m_flat].astype(np.float64)
+                if meta['needs_s2_boa_offset']:
+                    vals_m = np.maximum(1.0, vals_m - 1000.0)
+                s2_sums[:, b] += np.bincount(idx_m, weights=vals_m, minlength=n_objs)
+                s2_sq[:, b] += np.bincount(idx_m, weights=vals_m ** 2, minlength=n_objs)
+                s2_cnt[:, b] += np.bincount(idx_m, minlength=n_objs)
+
+        if ds_nisar is not None and nisar_sums is not None:
+            bpd = meta['nisar_bpd']
+            for b in range(meta['nbands_nisar']):
+                raw_b = self._read_raw_tile_band(ds_nisar.GetRasterBand(b + 1), x, y, xsize, ysize)
+                if raw_b is None:
+                    continue
+                arr = raw_b.astype(np.float32)
+                ndv = meta['nisar_nodatas'][b]
+                v_pix = np.isfinite(arr) & (arr != 0.0)
+                if ndv is not None and np.isfinite(ndv):
+                    v_pix &= (arr != float(ndv))
+                m_flat = valid_obj_flat & v_pix.ravel()
+                if not np.any(m_flat):
+                    continue
+                idx_m = flat_idx[m_flat]
+                vals_raw = arr.ravel()[m_flat].astype(np.float64)
+                if (b % bpd) in (0, 1):
+                    if meta['nisar_is_db'] or np.any(vals_raw < -0.5):
+                        vals_m = np.power(10.0, np.clip(vals_raw, -45.0, 15.0) / 10.0)
+                    else:
+                        vals_m = np.clip(vals_raw, 1e-6, 10.0)
+                else:
+                    vals_m = vals_raw
+                nisar_sums[:, b] += np.bincount(idx_m, weights=vals_m, minlength=n_objs)
+                nisar_sq[:, b] += np.bincount(idx_m, weights=vals_m ** 2, minlength=n_objs)
+                nisar_cnt[:, b] += np.bincount(idx_m, minlength=n_objs)
+
+    def _compute_feature_matrix_from_accumulators(
+        self,
+        n_objs: int,
+        latlons: np.ndarray,
+        meta: dict,
+        extractor,
+        device: str,
+        s1_sums: Optional[np.ndarray],
+        s1_sq: Optional[np.ndarray],
+        s1_cnt: Optional[np.ndarray],
+        s2_sums: Optional[np.ndarray],
+        s2_sq: Optional[np.ndarray],
+        s2_cnt: Optional[np.ndarray],
+        nisar_sums: Optional[np.ndarray],
+        nisar_sq: Optional[np.ndarray],
+        nisar_cnt: Optional[np.ndarray],
+        include_presto_nisar: bool = False,
+        aggregate_monthly: bool = True,
+        batch_size: int = 256,
+        progress_label: Optional[str] = None,
+    ) -> Tuple[np.ndarray, List[str]]:
+        """Builds full multimodal feature matrix and matching ordered column names from segment accumulators."""
+        feat_blocks = []
+        feat_names = []
+
+        s1_means, s1_stds, s1_profiles = None, None, None
+        if s1_sums is not None and meta['nbands_s1'] > 0:
+            c_safe = np.maximum(s1_cnt, 1).astype(np.float64)
+            m_lin = s1_sums / c_safe
+            v_lin = np.maximum(0.0, (s1_sq / c_safe) - (m_lin ** 2))
+            sd_lin = np.sqrt(v_lin)
+            has_obs = s1_cnt > 0
+            s1_means = np.where(has_obs, 10.0 * np.log10(np.maximum(m_lin, 1e-4)), np.nan).astype(np.float32)
+            s1_stds = np.where(has_obs, sd_lin / np.maximum(m_lin, 1e-6), np.nan).astype(np.float32)
+            feat_blocks.append(s1_means)
+            feat_names.extend([f's1_b{b_i}' for b_i in range(meta['nbands_s1'])])
+
+            nd1 = meta['num_dates_s1']
+            s1_profiles = np.full((n_objs, nd1, 2), np.nan, dtype=np.float32)
+            s1_profiles[:, :, 0] = (s1_means[:, nd1:2 * nd1] + 25.0) / 25.0
+            s1_profiles[:, :, 1] = (s1_means[:, :nd1] + 25.0) / 25.0
+
+        s2_means, s2_stds, s2_profiles = None, None, None
+        if s2_sums is not None and meta['nbands_s2'] > 0:
+            c_safe = np.maximum(s2_cnt, 1).astype(np.float64)
+            m_s2 = s2_sums / c_safe
+            v_s2 = np.maximum(0.0, (s2_sq / c_safe) - (m_s2 ** 2))
+            has_obs = s2_cnt > 0
+            s2_means = np.where(has_obs, m_s2, np.nan).astype(np.float32)
+            s2_stds = np.where(has_obs, np.sqrt(v_s2), np.nan).astype(np.float32)
+            feat_blocks.append(s2_means)
+            feat_names.extend([f's2_b{b_i}' for b_i in range(meta['nbands_s2'])])
+
+            nd2 = meta['num_dates_s2']
+            s2_profiles = (s2_means.reshape(n_objs, nd2, 9) / 10000.0).astype(np.float32)
+
+        nisar_means, nisar_stds, nisar_profiles = None, None, None
+        if nisar_sums is not None and meta['nbands_nisar'] > 0:
+            bpd = meta['nisar_bpd']
+            nbn = meta['nbands_nisar']
+            ndn = meta['num_dates_nisar']
+            c_safe = np.maximum(nisar_cnt, 1).astype(np.float64)
+            m_n = nisar_sums / c_safe
+            v_n = np.maximum(0.0, (nisar_sq / c_safe) - (m_n ** 2))
+            sd_n = np.sqrt(v_n)
+            has_obs = nisar_cnt > 0
+            nisar_means = np.full((n_objs, nbn), np.nan, dtype=np.float32)
+            nisar_stds = np.full((n_objs, nbn), np.nan, dtype=np.float32)
+            for b_i in range(nbn):
+                if (b_i % bpd) in (0, 1):
+                    nisar_means[:, b_i] = np.where(has_obs[:, b_i], 10.0 * np.log10(np.maximum(m_n[:, b_i], 1e-4)), np.nan)
+                    nisar_stds[:, b_i] = np.where(has_obs[:, b_i], sd_n[:, b_i] / np.maximum(m_n[:, b_i], 1e-6), np.nan)
+                else:
+                    nisar_means[:, b_i] = np.where(has_obs[:, b_i], m_n[:, b_i], np.nan)
+                    nisar_stds[:, b_i] = np.where(has_obs[:, b_i], sd_n[:, b_i], np.nan)
+            feat_blocks.append(nisar_means)
+            feat_names.extend([f'nisar_b{b_i}' for b_i in range(nbn)])
+
+            if include_presto_nisar and ndn > 0:
+                nisar_profiles = np.full((n_objs, ndn, 2), np.nan, dtype=np.float32)
+                for d in range(ndn):
+                    nisar_profiles[:, d, 0] = (nisar_means[:, d * bpd] + 25.0) / 25.0
+                    nisar_profiles[:, d, 1] = (nisar_means[:, d * bpd + 1] + 25.0) / 25.0
+
+        phys_indices, phys_names = compute_vegetation_and_sar_indices(
+            s1_means, s2_means, meta['num_dates_s1'], meta['num_dates_s2'],
+            s1_stds=s1_stds, s2_stds=s2_stds,
+            nisar_means=nisar_means, num_dates_nisar=meta['num_dates_nisar'],
+            nisar_stds=nisar_stds, nisar_bands_per_date=meta['nisar_bpd'],
+            s1_band_descs=meta['s1_band_descs'], s1_doys=meta['s1_doys'], s2_doys=meta['s2_doys']
+        )
+        if phys_indices.shape[1] > 0:
+            feat_blocks.append(phys_indices)
+            feat_names.extend(phys_names)
+
+        n_batches = math.ceil(n_objs / batch_size) if n_objs > 0 else 0
+        joint_chunks, s1_chunks, s2_chunks, nisar_chunks = [], [], [], []
+        for b_idx in range(n_batches):
+            s_i = b_idx * batch_size
+            e_i = min(n_objs, (b_idx + 1) * batch_size)
+            b_ll = torch.tensor(latlons[s_i:e_i], dtype=torch.float32, device=device)
+            b_s1_t = torch.from_numpy(s1_profiles[s_i:e_i]).to(device) if s1_profiles is not None else None
+            b_s2_t = torch.from_numpy(s2_profiles[s_i:e_i]).to(device) if s2_profiles is not None else None
+            b_nisar_t = torch.from_numpy(nisar_profiles[s_i:e_i]).to(device) if nisar_profiles is not None else None
+
+            joint_chunks.append(extractor.get_joint_embeddings(
+                b_s1_t, b_s2_t, b_ll, meta['month_tensor_joint'],
+                s1_doys=meta['s1_doys'], s2_doys=meta['s2_doys'],
+                s1_months=meta['month_tensor_s1'], s2_months=meta['month_tensor_s2'],
+                aggregate_monthly=aggregate_monthly
+            ))
+            if b_s1_t is not None:
+                s1_chunks.append(extractor.get_s1_embeddings(b_s1_t, b_ll, meta['month_tensor_s1'], aggregate_monthly=aggregate_monthly))
+            if b_s2_t is not None:
+                s2_chunks.append(extractor.get_s2_embeddings(b_s2_t, b_ll, meta['month_tensor_s2'], aggregate_monthly=aggregate_monthly))
+            if b_nisar_t is not None:
+                nisar_chunks.append(extractor.get_s1_embeddings(b_nisar_t, b_ll, meta['month_tensor_nisar'], aggregate_monthly=aggregate_monthly))
+
+            if progress_label and (n_batches > 1):
+                sys.stdout.write(f"\r    {progress_label}: {e_i}/{n_objs} segments ({(e_i/n_objs*100):.1f}%)...  ")
+                sys.stdout.flush()
+
+        if joint_chunks:
+            j_arr = np.vstack(joint_chunks).astype(np.float32)
+            feat_blocks.append(j_arr)
+            feat_names.extend([f'presto_joint_{f_i}' for f_i in range(j_arr.shape[1])])
+        if s1_chunks:
+            s1_e = np.vstack(s1_chunks).astype(np.float32)
+            feat_blocks.append(s1_e)
+            feat_names.extend([f'presto_s1_{f_i}' for f_i in range(s1_e.shape[1])])
+        if s2_chunks:
+            s2_e = np.vstack(s2_chunks).astype(np.float32)
+            feat_blocks.append(s2_e)
+            feat_names.extend([f'presto_s2_{f_i}' for f_i in range(s2_e.shape[1])])
+        if nisar_chunks:
+            n_e = np.vstack(nisar_chunks).astype(np.float32)
+            feat_blocks.append(n_e)
+            feat_names.extend([f'presto_nisar_{f_i}' for f_i in range(n_e.shape[1])])
+
+        X_mat = np.hstack(feat_blocks).astype(np.float32) if feat_blocks else np.zeros((n_objs, 0), dtype=np.float32)
+        return X_mat, feat_names
+
     # --- Stage 4: Multimodal Feature Extraction (Enhanced Vectorized Chunk I/O) ---
     def stage_4_selection(self, force_recompute=False):
         stage = 4
@@ -3311,307 +4144,152 @@ class ProcessingPipelineS1S2:
         extractor = PrestoMultimodalExtractor(device=device)
 
         gdf = gpd.read_file(str(self.learn_shp), engine="pyogrio")
-        seg_ds = gdal.Open(str(self.seg_tif))
-        seg_band = seg_ds.GetRasterBand(1)
-        cols, rows = seg_ds.RasterXSize, seg_ds.RasterYSize
-        gt = seg_ds.GetGeoTransform()
-        inv_gt = gdal.InvGeoTransform(gt)
-        proj = seg_ds.GetProjection()
+        seg_ds = ds_s1 = ds_s2 = ds_nisar = foot_ds = None
+        try:
+            seg_ds = gdal.Open(str(self.seg_tif))
+            seg_band = seg_ds.GetRasterBand(1)
+            cols, rows = seg_ds.RasterXSize, seg_ds.RasterYSize
+            gt = seg_ds.GetGeoTransform()
+            inv_gt = gdal.InvGeoTransform(gt)
+            proj = seg_ds.GetProjection()
 
-        gdf_wgs84 = gdf.to_crs("EPSG:4326")
-        if proj and gdf.crs:
-            from pyproj import CRS
-            target_crs = CRS.from_wkt(proj)
-            gdf_proj = gdf.to_crs(target_crs) if gdf.crs != target_crs else gdf
-        else:
-            gdf_proj = gdf
+            gdf_wgs84 = gdf.to_crs("EPSG:4326")
+            if proj and gdf.crs:
+                from pyproj import CRS
+                target_crs = CRS.from_wkt(proj)
+                gdf_proj = gdf.to_crs(target_crs) if gdf.crs != target_crs else gdf
+            else:
+                gdf_proj = gdf
 
-        if hasattr(gdf_proj.geometry, 'x'):
-            xs, ys = gdf_proj.geometry.x.values, gdf_proj.geometry.y.values
-        else:
-            xs, ys = gdf_proj.geometry.centroid.x.values, gdf_proj.geometry.centroid.y.values
+            if hasattr(gdf_proj.geometry, 'x'):
+                xs, ys = gdf_proj.geometry.x.values, gdf_proj.geometry.y.values
+            else:
+                xs, ys = gdf_proj.geometry.centroid.x.values, gdf_proj.geometry.centroid.y.values
 
-        pxs = (inv_gt[0] + inv_gt[1] * xs + inv_gt[2] * ys).astype(int)
-        pys = (inv_gt[3] + inv_gt[4] * xs + inv_gt[5] * ys).astype(int)
-        crop_ids = gdf['crop_id'].values
+            pxs = np.floor(inv_gt[0] + inv_gt[1] * xs + inv_gt[2] * ys).astype(int)
+            pys = np.floor(inv_gt[3] + inv_gt[4] * xs + inv_gt[5] * ys).astype(int)
+            crop_ids = gdf['crop_id'].values
 
-        target_segments = {}
-        segment_coords = {}
-        for idx, (px, py, cid) in enumerate(zip(pxs, pys, crop_ids)):
-            if 0 <= px < cols and 0 <= py < rows:
-                sid_arr = seg_band.ReadAsArray(px, py, 1, 1)
-                sid = int(sid_arr[0, 0]) if sid_arr is not None else 0
-                if sid > 0:
-                    target_segments[sid] = cid
-                    geom_wgs = gdf_wgs84.iloc[idx].geometry
-                    centroid_wgs = geom_wgs.centroid if hasattr(geom_wgs, 'centroid') else geom_wgs
-                    segment_coords[sid] = (centroid_wgs.y, centroid_wgs.x)
+            target_segments = {}
+            segment_coords = {}
+            for idx, (px, py, cid) in enumerate(zip(pxs, pys, crop_ids)):
+                if 0 <= px < cols and 0 <= py < rows:
+                    sid_arr = seg_band.ReadAsArray(int(px), int(py), 1, 1)
+                    sid = int(sid_arr[0, 0]) if sid_arr is not None else 0
+                    if sid > 0:
+                        target_segments[sid] = int(cid)
+                        geom_wgs = gdf_wgs84.iloc[idx].geometry
+                        centroid_wgs = geom_wgs.centroid if hasattr(geom_wgs, 'centroid') else geom_wgs
+                        segment_coords[sid] = (centroid_wgs.y, centroid_wgs.x)
 
-        print(f"    Found {len(target_segments)} unique training segments.")
-        target_sids = set(target_segments.keys())
+            print(f"    Found {len(target_segments)} unique training segments.")
+            if not target_segments:
+                raise RuntimeError("No valid training segments intersected the segmentation raster in Stage 4.")
 
-        ds_s1 = gdal.Open(str(self.s1_ras)) if self.s1_ras else None
-        ds_s2 = self._open_s2_aligned(ds_s1) if self.s2_ras else None
-        ds_nisar = self._open_nisar_aligned(ds_s1 if ds_s1 else ds_s2) if self.nisar_ras else None
+            sorted_sids = np.array(sorted(target_segments.keys()), dtype=np.int64)
+            n_target = len(sorted_sids)
 
-        nbands_s1 = ds_s1.RasterCount if ds_s1 else 0
-        nbands_s2 = ds_s2.RasterCount if ds_s2 else 0
-        nbands_nisar = ds_nisar.RasterCount if ds_nisar else 0
-        nisar_bpd = 4 if (nbands_nisar > 0 and nbands_nisar % 4 == 0) else (2 if nbands_nisar > 0 else 4)
-        num_dates_s1 = nbands_s1 // 2
-        num_dates_s2 = nbands_s2 // 9
-        num_dates_nisar = nbands_nisar // nisar_bpd if nbands_nisar > 0 else 0
+            ds_s1 = gdal.Open(str(self.s1_ras)) if self.s1_ras else None
+            ds_s2 = self._open_s2_aligned(ds_s1) if self.s2_ras else None
+            ds_nisar = self._open_nisar_aligned(ds_s1 if ds_s1 else ds_s2) if self.nisar_ras else None
+            foot_ds = gdal.Open(str(self.footprint_mask)) if self.footprint_mask.exists() else None
 
-        months_s1 = [parse_month_from_description(ds_s1.GetRasterBand(b).GetDescription()) for b in range(1, num_dates_s1 + 1)] if ds_s1 else [0]
-        months_s2 = [parse_month_from_description(ds_s2.GetRasterBand(b).GetDescription()) for b in range(1, nbands_s2 + 1, 9)] if ds_s2 else [0]
-        months_nisar = [parse_month_from_description(ds_nisar.GetRasterBand(b).GetDescription()) for b in range(1, nbands_nisar + 1, nisar_bpd)] if ds_nisar else [0]
-        nisar_is_db = ("db" in str(ds_nisar.GetRasterBand(1).GetDescription()).lower()) if (ds_nisar and nbands_nisar > 0) else True
-        needs_s2_boa_offset = _check_s2_needs_boa_offset_correction(ds_s2)
-        if needs_s2_boa_offset:
-            print("    [BOA OFFSET HARMONIZATION] Detected legacy N0400+/N05xx S2 stack without BOA_ADD_OFFSET correction; subtracting 1000 DN offset on the fly.")
+            meta = self._collect_modality_meta(ds_s1, ds_s2, ds_nisar, device)
+            if meta['needs_s2_boa_offset']:
+                print("    [BOA OFFSET HARMONIZATION] Detected legacy N0400+/N05xx S2 stack without BOA_ADD_OFFSET correction; subtracting 1000 DN offset on the fly.")
 
-        month_tensor_s1 = torch.tensor(months_s1, dtype=torch.long, device=device)
-        month_tensor_s2 = torch.tensor(months_s2, dtype=torch.long, device=device)
-        month_tensor_nisar = torch.tensor(months_nisar, dtype=torch.long, device=device)
-        month_tensor_joint = torch.tensor(months_s1 if num_dates_s1 >= num_dates_s2 else months_s2, dtype=torch.long, device=device)
-        s1_doys, s2_doys = parse_chronological_doys(ds_s1, num_dates_s1, ds_s2, num_dates_s2)
+            print("    Accumulating per-band segment statistics using vectorized chunked I/O...")
+            t_io_start = time.time()
+            tile_size = 2048
 
-        print("    Accumulating segment statistics using fast vectorized chunked I/O...")
-        t_io_start = time.time()
-        tile_size = 2048
-        accum_counts = {sid: 0 for sid in target_sids}
-        accum_s1_sums = {sid: np.zeros(nbands_s1, dtype=np.float64) for sid in target_sids} if ds_s1 else {}
-        accum_s1_sq_sums = {sid: np.zeros(nbands_s1, dtype=np.float64) for sid in target_sids} if ds_s1 else {}
-        accum_s2_sums = {sid: np.zeros(nbands_s2, dtype=np.float64) for sid in target_sids} if ds_s2 else {}
-        accum_s2_sq_sums = {sid: np.zeros(nbands_s2, dtype=np.float64) for sid in target_sids} if ds_s2 else {}
-        accum_nisar_sums = {sid: np.zeros(nbands_nisar, dtype=np.float64) for sid in target_sids} if ds_nisar else {}
-        accum_nisar_sq_sums = {sid: np.zeros(nbands_nisar, dtype=np.float64) for sid in target_sids} if ds_nisar else {}
-        target_sids_set = set(target_sids)
+            s1_sums = np.zeros((n_target, meta['nbands_s1']), dtype=np.float64) if ds_s1 else None
+            s1_sq = np.zeros((n_target, meta['nbands_s1']), dtype=np.float64) if ds_s1 else None
+            s1_cnt = np.zeros((n_target, meta['nbands_s1']), dtype=np.int64) if ds_s1 else None
+            s2_sums = np.zeros((n_target, meta['nbands_s2']), dtype=np.float64) if ds_s2 else None
+            s2_sq = np.zeros((n_target, meta['nbands_s2']), dtype=np.float64) if ds_s2 else None
+            s2_cnt = np.zeros((n_target, meta['nbands_s2']), dtype=np.int64) if ds_s2 else None
+            nisar_sums = np.zeros((n_target, meta['nbands_nisar']), dtype=np.float64) if ds_nisar else None
+            nisar_sq = np.zeros((n_target, meta['nbands_nisar']), dtype=np.float64) if ds_nisar else None
+            nisar_cnt = np.zeros((n_target, meta['nbands_nisar']), dtype=np.int64) if ds_nisar else None
+            px_totals = np.zeros(n_target, dtype=np.int64)
 
-        foot_ds = gdal.Open(str(self.footprint_mask)) if self.footprint_mask.exists() else None
-        for y in range(0, rows, tile_size):
-            for x in range(0, cols, tile_size):
-                xsize = min(tile_size, cols - x)
-                ysize = min(tile_size, rows - y)
+            for y in range(0, rows, tile_size):
+                for x in range(0, cols, tile_size):
+                    xsize = min(tile_size, cols - x)
+                    ysize = min(tile_size, rows - y)
 
-                sub_seg = seg_band.ReadAsArray(x, y, xsize, ysize)
-                if sub_seg is None:
-                    continue
-                if foot_ds is not None:
-                    foot_arr = safe_read_tile(foot_ds, x, y, xsize, ysize, band_idx=1, dtype=np.uint8)
-                    sub_seg[foot_arr == 0] = 0
-                u_in_tile, inv_arr = np.unique(sub_seg, return_inverse=True)
-                present_pairs = [(int(s), idx) for idx, s in enumerate(u_in_tile) if s in target_sids_set]
-                if not present_pairs:
-                    continue
+                    sub_seg = seg_band.ReadAsArray(x, y, xsize, ysize)
+                    if sub_seg is None:
+                        continue
+                    if foot_ds is not None:
+                        foot_arr = safe_read_tile(foot_ds, x, y, xsize, ysize, band_idx=1, dtype=np.uint8)
+                        sub_seg[foot_arr == 0] = 0
 
-                flat_inv = inv_arr.ravel()
-                counts = np.bincount(flat_inv)
-                for sid, idx in present_pairs:
-                    accum_counts[sid] += int(counts[idx])
+                    flat_seg = sub_seg.ravel().astype(np.int64)
+                    in_targ = np.isin(flat_seg, sorted_sids)
+                    if not np.any(in_targ):
+                        continue
 
-                if ds_s1:
-                    s1_tile = safe_read_tile(ds_s1, x, y, xsize, ysize)
-                    if s1_tile.ndim == 2: s1_tile = s1_tile[np.newaxis, ...]
-                    # Convert SAR dB to linear power scale for unbiased physical aggregation (0.0 NoData -> 1e-4)
-                    s1_tile_lin = np.where(
-                        np.abs(s1_tile) > 1e-5,
-                        np.power(10.0, np.clip(s1_tile, -45.0, 15.0) / 10.0),
-                        1e-4
+                    flat_idx = np.full(flat_seg.shape, n_target, dtype=np.int64)
+                    flat_idx[in_targ] = np.searchsorted(sorted_sids, flat_seg[in_targ])
+                    px_totals += np.bincount(flat_idx[in_targ], minlength=n_target)
+
+                    self._accumulate_tile_stats(
+                        flat_idx=flat_idx, minlength=n_target + 1,
+                        x=x, y=y, xsize=xsize, ysize=ysize,
+                        ds_s1=ds_s1, ds_s2=ds_s2, ds_nisar=ds_nisar, meta=meta,
+                        s1_sums=s1_sums, s1_sq=s1_sq, s1_cnt=s1_cnt,
+                        s2_sums=s2_sums, s2_sq=s2_sq, s2_cnt=s2_cnt,
+                        nisar_sums=nisar_sums, nisar_sq=nisar_sq, nisar_cnt=nisar_cnt,
                     )
-                    for b in range(nbands_s1):
-                        b_lin = s1_tile_lin[b].ravel()
-                        sums = np.bincount(flat_inv, weights=b_lin)
-                        sq_sums = np.bincount(flat_inv, weights=b_lin ** 2)
-                        for sid, idx in present_pairs:
-                            accum_s1_sums[sid][b] += float(sums[idx])
-                            accum_s1_sq_sums[sid][b] += float(sq_sums[idx])
 
-                if ds_s2:
-                    s2_tile = safe_read_tile(ds_s2, x, y, xsize, ysize)
-                    if s2_tile.ndim == 2: s2_tile = s2_tile[np.newaxis, ...]
-                    if needs_s2_boa_offset:
-                        s2_tile = np.where(s2_tile > 0, np.maximum(1.0, s2_tile - 1000.0), 0.0)
-                    for b in range(nbands_s2):
-                        b_vals = s2_tile[b].ravel()
-                        sums = np.bincount(flat_inv, weights=b_vals)
-                        sq_sums = np.bincount(flat_inv, weights=b_vals ** 2)
-                        for sid, idx in present_pairs:
-                            accum_s2_sums[sid][b] += float(sums[idx])
-                            accum_s2_sq_sums[sid][b] += float(sq_sums[idx])
+            print(f"    Vectorized chunk I/O completed in {time.time() - t_io_start:.1f}s.")
 
-                if ds_nisar:
-                    nisar_tile = safe_read_tile(ds_nisar, x, y, xsize, ysize)
-                    if nisar_tile.ndim == 2: nisar_tile = nisar_tile[np.newaxis, ...]
-                    for b in range(nbands_nisar):
-                        b_mod = b % nisar_bpd
-                        b_arr = nisar_tile[b]
-                        if b_mod in (0, 1):
-                            # Power bands (HHHH, HVHV): handle both dB (< 0) and linear gamma0 (> 0), mapping 0.0 NoData -> 1e-4
-                            if nisar_is_db or np.any(b_arr < -0.5):
-                                b_vals = np.where(
-                                    np.abs(b_arr) > 1e-5,
-                                    np.power(10.0, np.clip(b_arr, -45.0, 15.0) / 10.0),
-                                    1e-4
-                                ).ravel()
-                            else:
-                                b_vals = np.where(b_arr > 1e-6, np.clip(b_arr, 1e-6, 10.0), 1e-4).ravel()
-                        else:
-                            b_vals = b_arr.ravel()
-                        sums = np.bincount(flat_inv, weights=b_vals)
-                        sq_sums = np.bincount(flat_inv, weights=b_vals ** 2)
-                        for sid, idx in present_pairs:
-                            accum_nisar_sums[sid][b] += float(sums[idx])
-                            accum_nisar_sq_sums[sid][b] += float(sq_sums[idx])
+            keep_obj = px_totals > 0
+            valid_sids = sorted_sids[keep_obj]
+            s1_sums = s1_sums[keep_obj] if s1_sums is not None else None
+            s1_sq = s1_sq[keep_obj] if s1_sq is not None else None
+            s1_cnt = s1_cnt[keep_obj] if s1_cnt is not None else None
+            s2_sums = s2_sums[keep_obj] if s2_sums is not None else None
+            s2_sq = s2_sq[keep_obj] if s2_sq is not None else None
+            s2_cnt = s2_cnt[keep_obj] if s2_cnt is not None else None
+            nisar_sums = nisar_sums[keep_obj] if nisar_sums is not None else None
+            nisar_sq = nisar_sq[keep_obj] if nisar_sq is not None else None
+            nisar_cnt = nisar_cnt[keep_obj] if nisar_cnt is not None else None
 
-        print(f"    Vectorized chunk I/O completed in {time.time() - t_io_start:.1f}s.")
+            latlons = np.array([segment_coords.get(int(sid), (52.0, 5.0)) for sid in valid_sids], dtype=np.float32)
 
-        valid_sids = [sid for sid in target_sids if accum_counts[sid] > 0]
-        s1_means_list = []
-        s1_stds_list = []
-        s2_means_list = []
-        s2_stds_list = []
-        nisar_means_list = []
-        nisar_stds_list = []
-        batch_records = []
-        batch_s1_profiles = []
-        batch_s2_profiles = []
-        batch_nisar_profiles = []
-        batch_latlons = []
-
-        for sid in valid_sids:
-            cid = target_segments[sid]
-            cnt = accum_counts[sid]
-            lat, lon = segment_coords.get(sid, (52.0, 5.0))
-            record = {'crop_id': cid, 'seg_id': sid}
-
-            s1_mean = None
-            if ds_s1:
-                # Unbiased mean in dB from linear power accumulation
-                mean_lin = (accum_s1_sums[sid] / cnt).astype(np.float64)
-                var_lin = (accum_s1_sq_sums[sid] / cnt) - (mean_lin ** 2)
-                std_lin = np.sqrt(np.maximum(var_lin, 0.0))
-                # Convert linear mean back to physical dB
-                s1_mean = (10.0 * np.log10(np.maximum(mean_lin, 1e-4))).astype(np.float32)
-                # Scale-invariant texture (CV = std / mean)
-                s1_std = (std_lin / (mean_lin + 1e-6)).astype(np.float32)
-                s1_means_list.append(s1_mean)
-                s1_stds_list.append(s1_std)
-
-                for b_i, val in enumerate(s1_mean):
-                    record[f's1_b{b_i}'] = float(val)
-
-                s1_prof = np.zeros((num_dates_s1, 2), dtype=np.float32)
-                for d in range(num_dates_s1):
-                    s1_prof[d, 0] = (s1_mean[num_dates_s1 + d] + 25.0) / 25.0
-                    s1_prof[d, 1] = (s1_mean[d] + 25.0) / 25.0
-                batch_s1_profiles.append(s1_prof)
-
-            s2_mean = None
-            if ds_s2:
-                s2_mean = (accum_s2_sums[sid] / cnt).astype(np.float32)
-                var_s2 = (accum_s2_sq_sums[sid] / cnt) - (s2_mean.astype(np.float64) ** 2)
-                s2_std = np.sqrt(np.maximum(var_s2, 0.0)).astype(np.float32)
-                s2_means_list.append(s2_mean)
-                s2_stds_list.append(s2_std)
-
-                for b_i, val in enumerate(s2_mean):
-                    record[f's2_b{b_i}'] = float(val)
-
-                s2_prof = np.zeros((num_dates_s2, 9), dtype=np.float32)
-                for d in range(num_dates_s2):
-                    for band_idx in range(9):
-                        s2_prof[d, band_idx] = s2_mean[d * 9 + band_idx] / 10000.0
-                batch_s2_profiles.append(s2_prof)
-
-            if ds_nisar:
-                nisar_mean = np.zeros(nbands_nisar, dtype=np.float32)
-                nisar_std = np.zeros(nbands_nisar, dtype=np.float32)
-                for b_i in range(nbands_nisar):
-                    m_val = float(accum_nisar_sums[sid][b_i] / cnt)
-                    v_val = max(0.0, float(accum_nisar_sq_sums[sid][b_i] / cnt) - (m_val ** 2))
-                    sd_val = math.sqrt(v_val)
-                    if (b_i % nisar_bpd) in (0, 1):
-                        nisar_mean[b_i] = float(10.0 * math.log10(max(m_val, 1e-4)))
-                        nisar_std[b_i] = float(sd_val / (m_val + 1e-6))
-                    else:
-                        nisar_mean[b_i] = float(m_val)
-                        nisar_std[b_i] = float(sd_val)
-                    record[f'nisar_b{b_i}'] = float(nisar_mean[b_i])
-                nisar_means_list.append(nisar_mean)
-                nisar_stds_list.append(nisar_std)
-
-                nisar_prof = np.zeros((num_dates_nisar, 2), dtype=np.float32)
-                for d in range(num_dates_nisar):
-                    nisar_prof[d, 0] = (nisar_mean[d * nisar_bpd] + 25.0) / 25.0
-                    nisar_prof[d, 1] = (nisar_mean[d * nisar_bpd + 1] + 25.0) / 25.0
-                batch_nisar_profiles.append(nisar_prof)
-
-            batch_records.append(record)
-            batch_latlons.append([lat, lon])
-
-        # Physical indices with intra-object variance / texture features
-        s1_means_arr = np.array(s1_means_list, dtype=np.float32) if s1_means_list else None
-        s1_stds_arr = np.array(s1_stds_list, dtype=np.float32) if s1_stds_list else None
-        s2_means_arr = np.array(s2_means_list, dtype=np.float32) if s2_means_list else None
-        s2_stds_arr = np.array(s2_stds_list, dtype=np.float32) if s2_stds_list else None
-        nisar_means_arr = np.array(nisar_means_list, dtype=np.float32) if nisar_means_list else None
-        nisar_stds_arr = np.array(nisar_stds_list, dtype=np.float32) if nisar_stds_list else None
-
-        phys_indices_arr, phys_names = compute_vegetation_and_sar_indices(
-            s1_means_arr, s2_means_arr, num_dates_s1, num_dates_s2,
-            s1_stds=s1_stds_arr, s2_stds=s2_stds_arr,
-            nisar_means=nisar_means_arr, num_dates_nisar=num_dates_nisar,
-            nisar_stds=nisar_stds_arr, nisar_bands_per_date=nisar_bpd
-        )
-        print(f"    Computed {phys_indices_arr.shape[1]} physical Red-Edge, SAR phenological & texture features.")
-        for r_idx, rec in enumerate(batch_records):
-            for f_i, f_name in enumerate(phys_names):
-                rec[f_name] = float(phys_indices_arr[r_idx, f_i])
-
-        print(f"    Computing Presto Joint Multimodal embeddings in parallel batches (total {len(batch_records)} valid segments)...")
-        batch_size = 256
-        n_batches = math.ceil(len(batch_records) / batch_size) if batch_records else 0
-        for b_idx in range(n_batches):
-            start_i = b_idx * batch_size
-            end_i = min(len(batch_records), (b_idx + 1) * batch_size)
-            b_ll = torch.tensor(batch_latlons[start_i:end_i], dtype=torch.float32, device=device)
-
-            b_s1_t = torch.from_numpy(np.stack(batch_s1_profiles[start_i:end_i], axis=0)).to(device) if batch_s1_profiles else None
-            b_s2_t = torch.from_numpy(np.stack(batch_s2_profiles[start_i:end_i], axis=0)).to(device) if batch_s2_profiles else None
-            b_nisar_t = torch.from_numpy(np.stack(batch_nisar_profiles[start_i:end_i], axis=0)).to(device) if batch_nisar_profiles else None
-
-            embs_joint = extractor.get_joint_embeddings(
-                b_s1_t, b_s2_t, b_ll, month_tensor_joint, s1_doys=s1_doys, s2_doys=s2_doys
+            print(f"    Computing features & Presto embeddings (total {len(valid_sids)} valid segments)...")
+            X_mat, feat_names = self._compute_feature_matrix_from_accumulators(
+                n_objs=len(valid_sids), latlons=latlons, meta=meta,
+                extractor=extractor, device=device,
+                s1_sums=s1_sums, s1_sq=s1_sq, s1_cnt=s1_cnt,
+                s2_sums=s2_sums, s2_sq=s2_sq, s2_cnt=s2_cnt,
+                nisar_sums=nisar_sums, nisar_sq=nisar_sq, nisar_cnt=nisar_cnt,
+                include_presto_nisar=False,
+                aggregate_monthly=True,
+                batch_size=256,
+                progress_label="Presto batch progress",
             )
-            for rec_i, emb in enumerate(embs_joint):
-                for f_i, f_val in enumerate(emb):
-                    batch_records[start_i + rec_i][f'presto_joint_{f_i}'] = float(f_val)
 
-            if b_s1_t is not None:
-                embs_s1 = extractor.get_s1_embeddings(b_s1_t, b_ll, month_tensor_s1)
-                for rec_i, emb in enumerate(embs_s1):
-                    for f_i, f_val in enumerate(emb):
-                        batch_records[start_i + rec_i][f'presto_s1_{f_i}'] = float(f_val)
+            df = pd.DataFrame(X_mat, columns=feat_names)
+            df.insert(0, 'seg_id', valid_sids.astype(np.int64))
+            df.insert(0, 'crop_id', np.array([target_segments[int(sid)] for sid in valid_sids], dtype=np.int64))
+            df.to_csv(self.sel_csv, index=False)
 
-            if b_s2_t is not None:
-                embs_s2 = extractor.get_s2_embeddings(b_s2_t, b_ll, month_tensor_s2)
-                for rec_i, emb in enumerate(embs_s2):
-                    for f_i, f_val in enumerate(emb):
-                        batch_records[start_i + rec_i][f'presto_s2_{f_i}'] = float(f_val)
-
-            if b_nisar_t is not None:
-                embs_nisar = extractor.get_s1_embeddings(b_nisar_t, b_ll, month_tensor_nisar)
-                for rec_i, emb in enumerate(embs_nisar):
-                    for f_i, f_val in enumerate(emb):
-                        batch_records[start_i + rec_i][f'presto_nisar_{f_i}'] = float(f_val)
-
-            sys.stdout.write(f"\r    Presto batch progress: {end_i}/{len(batch_records)} segments ({(end_i/len(batch_records)*100):.1f}%)...  ")
-            sys.stdout.flush()
-
-        df = pd.DataFrame(batch_records)
-        df.to_csv(self.sel_csv, index=False)
-        print(f"\n    Multimodal features saved to {self.sel_csv} ({df.shape[1] - 2} features).\n")
+            meta_sidecar = self.sel_csv.with_suffix('.meta.json')
+            try:
+                with open(meta_sidecar, 'w', encoding='utf-8') as mf:
+                    json.dump({'presto_monthly_agg': True, 'include_presto_nisar': False}, mf)
+            except Exception:
+                pass
+            print(f"\n    Multimodal features saved to {self.sel_csv} ({len(feat_names)} features).\n")
+        finally:
+            foot_ds = None
+            ds_nisar = None
+            ds_s2 = None
+            ds_s1 = None
+            seg_ds = None
     # --- Stage 5: Train Unified MLP + XGBoost Fusion Ensemble (with Outlier Cleaning) ---
     def stage_5_train_classifier(self, force_recompute=False, **kwargs):
         stage = 5
@@ -3635,7 +4313,8 @@ class ProcessingPipelineS1S2:
                 print(f"[Stage {stage}/{self.total_stages}] Fusion Ensemble model exists ({self.model_pkl.name}), skipping.")
                 return
 
-        print(f"[Stage {stage}/{self.total_stages}] Training Unified Multimodal Fusion Ensemble (PyTorch MLP + XGBoost with Label Noise Filtering)...")
+        cls_mode = getattr(self, 'classifier_model', 'mlpxgb_presto')
+        print(f"[Stage {stage}/{self.total_stages}] Training Classifier [{cls_mode.upper()}] with Label Noise Filtering...")
 
         df = pd.read_csv(self.sel_csv)
         y_raw = df['crop_id'].values
@@ -3646,7 +4325,13 @@ class ProcessingPipelineS1S2:
         all_classes = np.unique(y_raw)
         n_jobs = int(os.environ.get("OMP_NUM_THREADS", 4))
 
-        if self.mlp_weight == 'auto':
+        if cls_mode == 'mlp':
+            weight_mlp, temp_mlp, temp_xgb = 1.0, 1.2, 1.0
+            cal_summary = {'calibrated': False, 'mode': 'pure_mlp', 'weight_mlp': 1.0, 'temperature_mlp': 1.2, 'temperature_xgb': 1.0}
+        elif cls_mode == 'xgb':
+            weight_mlp, temp_mlp, temp_xgb = 0.0, 1.2, 1.0
+            cal_summary = {'calibrated': False, 'mode': 'pure_xgb', 'weight_mlp': 0.0, 'temperature_mlp': 1.2, 'temperature_xgb': 1.0}
+        elif self.mlp_weight == 'auto':
             weight_mlp, temp_mlp, temp_xgb, cal_summary = _calibrate_fusion_ensemble(
                 X_raw=X_raw,
                 y_raw=y_raw,
@@ -3672,61 +4357,94 @@ class ProcessingPipelineS1S2:
 
         class_weights = _calculate_class_weights(y, all_classes)
 
-        scaler = StandardScaler()
-        X_scaled = scaler.fit_transform(X)
+        scaler = make_pipeline(SimpleImputer(strategy='mean'), StandardScaler())
+        X_sanitized = np.where(np.isfinite(X), X, np.nan)
+        X_scaled = np.nan_to_num(scaler.fit_transform(X_sanitized), nan=0.0, posinf=0.0, neginf=0.0)
 
-        mlp = TorchMLPClassifier(
-            hidden_layer_sizes=(512, 256, 128),
-            max_iter=200,
-            batch_size=256,
-            lr=0.001,
-            class_weights=class_weights,
-            all_classes=all_classes,
-            temperature=temp_mlp
-        )
+        mlp = None
+        if cls_mode != 'xgb':
+            mlp = TorchMLPClassifier(
+                hidden_layer_sizes=(512, 256, 128),
+                max_iter=200,
+                batch_size=256,
+                lr=0.001,
+                class_weights=class_weights,
+                all_classes=all_classes,
+                temperature=temp_mlp
+            )
 
-        if HAS_XGBOOST:
-            xgb_clf = xgb.XGBClassifier(
-                n_estimators=350,
-                max_depth=7,
-                learning_rate=0.08,
-                subsample=0.85,
-                colsample_bytree=0.85,
-                tree_method='hist',
-                random_state=42,
-                n_jobs=n_jobs,
-                eval_metric='mlogloss'
-            )
-        else:
-            print("    [INFO] XGBoost not found in environment; using sklearn.ensemble.HistGradientBoostingClassifier.")
-            xgb_clf = HistGradientBoostingClassifier(
-                max_iter=300,
-                learning_rate=0.08,
-                max_depth=7,
-                random_state=42
-            )
+        xgb_clf = None
+        if cls_mode != 'mlp':
+            if HAS_XGBOOST:
+                xgb_clf = xgb.XGBClassifier(
+                    n_estimators=350,
+                    max_depth=7,
+                    learning_rate=0.08,
+                    subsample=0.85,
+                    colsample_bytree=0.85,
+                    tree_method='hist',
+                    random_state=42,
+                    n_jobs=n_jobs,
+                    eval_metric='mlogloss'
+                )
+            else:
+                print("    [INFO] XGBoost not found in environment; using sklearn.ensemble.HistGradientBoostingClassifier.")
+                xgb_clf = HistGradientBoostingClassifier(
+                    max_iter=300,
+                    learning_rate=0.08,
+                    max_depth=7,
+                    random_state=42
+                )
 
         ensemble = EnsembleClassifier(
             mlp_model=mlp,
             xgb_model=xgb_clf,
             weight_mlp=weight_mlp,
             temperature_mlp=temp_mlp,
-            temperature_xgb=temp_xgb
+            temperature_xgb=temp_xgb,
+            all_classes=all_classes,
         )
-        ensemble.fit(X_scaled, y)
+        ensemble.fit(X_scaled, y, sample_weight_classes=class_weights)
         ensemble.auto_calibrated = bool(cal_summary.get('calibrated', False))
         ensemble.calibration_metrics = cal_summary
 
-        joblib.dump({'model': ensemble, 'scaler': scaler, 'features': feature_cols, 'calibration': cal_summary}, self.model_pkl)
+        presto_monthly_agg = False
+        meta_sidecar = self.sel_csv.with_suffix('.meta.json')
+        if meta_sidecar.exists():
+            try:
+                with open(meta_sidecar, 'r', encoding='utf-8') as mf:
+                    presto_monthly_agg = bool(json.load(mf).get('presto_monthly_agg', False))
+            except Exception:
+                presto_monthly_agg = False
+
+        joblib.dump(
+            {
+                'model': ensemble,
+                'scaler': scaler,
+                'features': feature_cols,
+                'calibration': cal_summary,
+                'presto_monthly_agg': presto_monthly_agg,
+                'classifier_model': cls_mode,
+            },
+            self.model_pkl
+        )
         print(f"    [OK] Model successfully trained and serialized: {self.model_pkl}\n")
     # --- Stage 6: Tile-based Object Inference with Bayesian Priors & Spatial Uncertainty ---
     def stage_6_classify_vector(self, force_recompute=False):
         stage = 6
-        if self.class_tif.exists() and self.entropy_tif.exists() and not force_recompute:
+        if (
+            self.class_tif.exists()
+            and self.conf_tif.exists()
+            and self.entropy_tif.exists()
+            and self.margin_tif.exists()
+            and not force_recompute
+            and not self.overwrite
+            and not self._is_artifact_stale(self.class_tif, [self.model_pkl, self.seg_tif, self.footprint_mask, self.s1_ras, self.s2_ras, self.nisar_ras])
+        ):
             print(f"[Stage {stage}/{self.total_stages}] Classification rasters exist, skipping.")
             return
 
-        print(f"[Stage {stage}/{self.total_stages}] Running Vectorized Tile-based Inference with Bayesian Priors & Spatial Uncertainty...")
+        print(f"[Stage {stage}/{self.total_stages}] Running Two-Pass Seam-Free Inference with Bayesian Priors & Spatial Uncertainty...")
         main_mod = sys.modules.get('__main__')
         if main_mod:
             setattr(main_mod, 'EnsembleClassifier', EnsembleClassifier)
@@ -3738,34 +4456,22 @@ class ProcessingPipelineS1S2:
         data = joblib.load(self.model_pkl)
         clf = data['model']
         scaler = data['scaler']
+        use_monthly_agg = bool(data.get('presto_monthly_agg', False))
+        saved_features = list(data.get('features', []))
+        include_presto_nisar = any('presto_nisar_' in str(f).lower() for f in saved_features) if saved_features else False
+        model_uses_nisar = any('nisar' in str(f).lower() for f in saved_features) if saved_features else (self.nisar_ras is not None)
 
         w_loaded = getattr(clf, 'weight_mlp', 0.65)
         tm_loaded = getattr(clf, 'temperature_mlp', getattr(getattr(clf, 'mlp_model', None), 'temperature', 1.2))
         tx_loaded = getattr(clf, 'temperature_xgb', 1.0)
         cal_tag = 'AUTO' if getattr(clf, 'auto_calibrated', False) else 'FIXED'
-        print(f"    Loaded Fusion Ensemble [{cal_tag}]: weight_mlp={w_loaded:.3f}, weight_xgb={1.0 - w_loaded:.3f}, T_mlp={tm_loaded:.2f}, T_xgb={tx_loaded:.2f}")
+        print(f"    Loaded Ensemble [{cal_tag}]: weight_mlp={w_loaded:.3f}, weight_xgb={1.0 - w_loaded:.3f}, T_mlp={tm_loaded:.2f}, T_xgb={tx_loaded:.2f} | monthly_presto={use_monthly_agg}")
 
         ref_ras = self.s1_ras if self.s1_ras else self.s2_ras
         ds_info = gdal.Open(str(ref_ras))
         cols, rows = ds_info.RasterXSize, ds_info.RasterYSize
         gt, proj = ds_info.GetGeoTransform(), ds_info.GetProjection()
-
-        driver = gdal.GetDriverByName('GTiff')
-        ds_cls = driver.Create(str(self.class_tif), cols, rows, 1, gdal.GDT_Int32, options=get_gdal_creation_options(predictor=2))
-        ds_cls.SetGeoTransform(gt)
-        ds_cls.SetProjection(proj)
-
-        ds_conf = driver.Create(str(self.conf_tif), cols, rows, 1, gdal.GDT_Float32, options=get_gdal_creation_options(predictor=3))
-        ds_conf.SetGeoTransform(gt)
-        ds_conf.SetProjection(proj)
-
-        ds_ent = driver.Create(str(self.entropy_tif), cols, rows, 1, gdal.GDT_Float32, options=get_gdal_creation_options(predictor=3))
-        ds_ent.SetGeoTransform(gt)
-        ds_ent.SetProjection(proj)
-
-        ds_mar = driver.Create(str(self.margin_tif), cols, rows, 1, gdal.GDT_Float32, options=get_gdal_creation_options(predictor=3))
-        ds_mar.SetGeoTransform(gt)
-        ds_mar.SetProjection(proj)
+        ds_info = None
 
         df_learn = pd.read_csv(self.sel_csv)
         classes = clf.classes_
@@ -3784,13 +4490,15 @@ class ProcessingPipelineS1S2:
             except Exception as e:
                 print(f"    [WARNING] Could not read crop names from shapefile: {e}")
 
+        external_priors = None
         country_priors_file = self.aux_dir / "shapefiles_samples" / self.country / "priors.json"
         if country_priors_file.exists():
             try:
                 with open(country_priors_file, 'r', encoding='utf-8') as pf:
                     priors_data = json.load(pf)
-                    for p_idx, p_name in enumerate(priors_data.keys(), start=1):
-                        if p_idx not in id_to_name:
+                    external_priors = {str(k).strip().lower(): float(v) for k, v in priors_data.items() if v is not None}
+                    if not id_to_name:
+                        for p_idx, p_name in enumerate(priors_data.keys(), start=1):
                             id_to_name[p_idx] = p_name.title()
             except Exception:
                 pass
@@ -3800,7 +4508,8 @@ class ProcessingPipelineS1S2:
             class_counts=class_counts,
             total_samples=len(df_learn),
             id_to_name=id_to_name,
-            country=self.country
+            country=self.country,
+            external_priors=external_priors,
         )
         pos_p = priors_arr[priors_arr > 0]
         spread = float(pos_p.max() / pos_p.min()) if len(pos_p) > 0 else 1.0
@@ -3812,359 +4521,386 @@ class ProcessingPipelineS1S2:
             c_cnt = class_counts.get(c_val, 0)
             print(f"      - Class {int(c_val):>2} ({c_name:<26}): samples={c_cnt:>5} -> prior={p_val * 100:5.2f}%")
 
-        seg_ds = gdal.Open(str(self.seg_tif))
-        foot_ds = gdal.Open(str(self.footprint_mask))
+        ds_cls = ds_conf = ds_ent = ds_mar = seg_ds = foot_ds = ds_s1 = ds_s2 = ds_nisar = None
+        try:
+            driver = gdal.GetDriverByName('GTiff')
+            ds_cls = driver.Create(str(self.class_tif), cols, rows, 1, gdal.GDT_Int32, options=get_gdal_creation_options(predictor=2))
+            ds_cls.SetGeoTransform(gt)
+            ds_cls.SetProjection(proj)
+            ds_cls.GetRasterBand(1).SetNoDataValue(0)
 
-        device = "cuda" if (HAS_TORCH and torch.cuda.is_available()) else "cpu"
-        extractor = PrestoMultimodalExtractor(device=device)
+            ds_conf = driver.Create(str(self.conf_tif), cols, rows, 1, gdal.GDT_Float32, options=get_gdal_creation_options(predictor=3))
+            ds_conf.SetGeoTransform(gt)
+            ds_conf.SetProjection(proj)
+            ds_conf.GetRasterBand(1).SetNoDataValue(0.0)
 
-        ds_s1 = gdal.Open(str(self.s1_ras)) if self.s1_ras else None
-        ds_s2 = self._open_s2_aligned(ds_s1) if self.s2_ras else None
-        saved_features = data.get('features', [])
-        model_uses_nisar = any('nisar' in str(f).lower() for f in saved_features) if saved_features else (self.nisar_ras is not None)
-        ds_nisar = self._open_nisar_aligned(ds_s1 if ds_s1 else ds_s2) if (self.nisar_ras and model_uses_nisar) else None
+            ds_ent = driver.Create(str(self.entropy_tif), cols, rows, 1, gdal.GDT_Float32, options=get_gdal_creation_options(predictor=3))
+            ds_ent.SetGeoTransform(gt)
+            ds_ent.SetProjection(proj)
+            ds_ent.GetRasterBand(1).SetNoDataValue(-1.0)
 
-        nbands_s1 = ds_s1.RasterCount if ds_s1 else 0
-        nbands_s2 = ds_s2.RasterCount if ds_s2 else 0
-        nbands_nisar = ds_nisar.RasterCount if ds_nisar else 0
-        nisar_bpd = 4 if (nbands_nisar > 0 and nbands_nisar % 4 == 0) else (2 if nbands_nisar > 0 else 4)
-        num_dates_s1 = nbands_s1 // 2
-        num_dates_s2 = nbands_s2 // 9
-        num_dates_nisar = nbands_nisar // nisar_bpd if nbands_nisar > 0 else 0
+            ds_mar = driver.Create(str(self.margin_tif), cols, rows, 1, gdal.GDT_Float32, options=get_gdal_creation_options(predictor=3))
+            ds_mar.SetGeoTransform(gt)
+            ds_mar.SetProjection(proj)
+            ds_mar.GetRasterBand(1).SetNoDataValue(-1.0)
 
-        months_s1 = [parse_month_from_description(ds_s1.GetRasterBand(b).GetDescription()) for b in range(1, num_dates_s1 + 1)] if ds_s1 else [0]
-        months_s2 = [parse_month_from_description(ds_s2.GetRasterBand(b).GetDescription()) for b in range(1, nbands_s2 + 1, 9)] if ds_s2 else [0]
-        months_nisar = [parse_month_from_description(ds_nisar.GetRasterBand(b).GetDescription()) for b in range(1, nbands_nisar + 1, nisar_bpd)] if ds_nisar else [0]
-        nisar_is_db = ("db" in str(ds_nisar.GetRasterBand(1).GetDescription()).lower()) if (ds_nisar and nbands_nisar > 0) else True
-        needs_s2_boa_offset = _check_s2_needs_boa_offset_correction(ds_s2)
-        if needs_s2_boa_offset:
-            print("    [BOA OFFSET HARMONIZATION] Detected legacy N0400+/N05xx S2 stack without BOA_ADD_OFFSET correction; subtracting 1000 DN offset on the fly.")
-        month_tensor_s1 = torch.tensor(months_s1, dtype=torch.long, device=device)
-        month_tensor_s2 = torch.tensor(months_s2, dtype=torch.long, device=device)
-        month_tensor_nisar = torch.tensor(months_nisar, dtype=torch.long, device=device)
-        month_tensor_joint = torch.tensor(months_s1 if num_dates_s1 >= num_dates_s2 else months_s2, dtype=torch.long, device=device)
-        s1_doys, s2_doys = parse_chronological_doys(ds_s1, num_dates_s1, ds_s2, num_dates_s2)
+            seg_ds = gdal.Open(str(self.seg_tif))
+            foot_ds = gdal.Open(str(self.footprint_mask)) if (self.footprint_mask and self.footprint_mask.exists()) else None
 
-        from scipy import ndimage
-        srs_ras = osr.SpatialReference()
-        srs_ras.ImportFromWkt(proj)
-        ras_epsg = srs_ras.GetAttrValue("AUTHORITY", 1) or "3857"
-        from pyproj import Transformer
-        transformer_to_wgs84 = Transformer.from_crs(f"EPSG:{ras_epsg}", "EPSG:4326", always_xy=True)
+            device = "cuda" if (HAS_TORCH and torch.cuda.is_available()) else "cpu"
+            extractor = PrestoMultimodalExtractor(device=device)
 
-        tile_size = 2048
-        tile_coords = []
-        for y in range(0, rows, tile_size):
-            for x in range(0, cols, tile_size):
-                xsize = min(tile_size, cols - x)
-                ysize = min(tile_size, rows - y)
-                tile_coords.append((x, y, xsize, ysize))
+            ds_s1 = gdal.Open(str(self.s1_ras)) if self.s1_ras else None
+            ds_s2 = self._open_s2_aligned(ds_s1) if self.s2_ras else None
+            ds_nisar = self._open_nisar_aligned(ds_s1 if ds_s1 else ds_s2) if (self.nisar_ras and model_uses_nisar) else None
 
-        total_tiles = len(tile_coords)
-        total_segments_classified = 0
-        t_infer_start = time.time()
+            meta = self._collect_modality_meta(ds_s1, ds_s2, ds_nisar, device)
+            if meta['needs_s2_boa_offset']:
+                print("    [BOA OFFSET HARMONIZATION] Detected legacy N0400+/N05xx S2 stack without BOA_ADD_OFFSET correction; subtracting 1000 DN offset on the fly.")
 
-        print(f"    Starting asynchronous tile-based inference with Producer-Consumer GPU pipeline ({total_tiles} tiles of {tile_size}x{tile_size} px)...")
+            srs_ras = osr.SpatialReference()
+            srs_ras.ImportFromWkt(proj)
+            ras_epsg = srs_ras.GetAttrValue("AUTHORITY", 1) or "3857"
+            from pyproj import Transformer
+            transformer_to_wgs84 = Transformer.from_crs(f"EPSG:{ras_epsg}", "EPSG:4326", always_xy=True)
 
-        batch_queue = queue.Queue(maxsize=2)
-        producer_error = [None]
+            tile_size = 2048
+            tile_coords = []
+            for y in range(0, rows, tile_size):
+                for x in range(0, cols, tile_size):
+                    tile_coords.append((x, y, min(tile_size, cols - x), min(tile_size, rows - y)))
+            total_tiles = len(tile_coords)
 
-        def _tile_producer_worker():
-            try:
-                for idx, (x, y, xsize, ysize) in enumerate(tile_coords):
-                    if producer_error[0] is not None:
-                        break
-                    tile_cnt = idx + 1
+            def _align_and_predict(X_mat: np.ndarray, feat_names: List[str]):
+                if saved_features:
+                    if feat_names != saved_features:
+                        if set(saved_features).issubset(set(feat_names)):
+                            col_idx = [feat_names.index(f) for f in saved_features]
+                            X_mat = X_mat[:, col_idx]
+                        elif X_mat.shape[1] != len(saved_features):
+                            raise ValueError(
+                                f"Stage 6 feature count mismatch: extracted {X_mat.shape[1]} features "
+                                f"({len(feat_names)} named) vs model expects {len(saved_features)} features."
+                            )
+                X_sanitized = np.where(np.isfinite(X_mat), X_mat, np.nan)
+                X_scaled = scaler.transform(X_sanitized)
+                raw_probs = clf.predict_proba(X_scaled)
+                corr_probs = raw_probs * priors_arr
+                row_sums = np.sum(corr_probs, axis=1, keepdims=True)
+                corr_probs = np.where(row_sums > 1e-12, corr_probs / np.maximum(row_sums, 1e-12), raw_probs)
+                preds = clf.classes_[np.argmax(corr_probs, axis=1)].astype(np.int32)
+                confs = np.max(corr_probs, axis=1).astype(np.float32)
+                n_cls = len(clf.classes_)
+                log_k = np.log(max(n_cls, 2))
+                ent = np.clip(-np.sum(corr_probs * np.log(corr_probs + 1e-12), axis=1) / log_k, 0.0, 1.0).astype(np.float32)
+                if n_cls > 1:
+                    part_p = np.partition(corr_probs, -2, axis=1)
+                    mar = (part_p[:, -1] - part_p[:, -2]).astype(np.float32)
+                else:
+                    mar = np.ones_like(confs)
+                return preds, confs, ent, mar
+
+            # --- Pass 1: Identify seam-crossing segments & classify them globally ---
+            boundary_sids_set = set()
+            seg_band = seg_ds.GetRasterBand(1)
+            foot_band = foot_ds.GetRasterBand(1) if foot_ds is not None else None
+            for x_seam in range(tile_size, cols, tile_size):
+                col_seg = seg_band.ReadAsArray(x_seam - 1, 0, 2, rows)
+                if col_seg is not None:
+                    if foot_band is not None:
+                        col_foot = foot_band.ReadAsArray(x_seam - 1, 0, 2, rows)
+                        if col_foot is not None:
+                            col_seg = np.where(col_foot > 0, col_seg, 0)
+                    u_c = np.unique(col_seg)
+                    boundary_sids_set.update(int(s) for s in u_c if s > 0)
+            for y_seam in range(tile_size, rows, tile_size):
+                row_seg = seg_band.ReadAsArray(0, y_seam - 1, cols, 2)
+                if row_seg is not None:
+                    if foot_band is not None:
+                        row_foot = foot_band.ReadAsArray(0, y_seam - 1, cols, 2)
+                        if row_foot is not None:
+                            row_seg = np.where(row_foot > 0, row_seg, 0)
+                    u_r = np.unique(row_seg)
+                    boundary_sids_set.update(int(s) for s in u_r if s > 0)
+
+            boundary_sids_arr = np.array(sorted(boundary_sids_set), dtype=np.int64)
+            n_bnd = len(boundary_sids_arr)
+            bnd_cls = np.zeros(n_bnd, dtype=np.int32)
+            bnd_conf = np.zeros(n_bnd, dtype=np.float32)
+            bnd_ent = np.full(n_bnd, -1.0, dtype=np.float32)
+            bnd_mar = np.full(n_bnd, -1.0, dtype=np.float32)
+
+            if n_bnd > 0:
+                print(f"    [Pass 1/2] Accumulating exact global statistics for {n_bnd:,} tile-seam boundary parcels...")
+                b_s1_sums = np.zeros((n_bnd, meta['nbands_s1']), dtype=np.float64) if ds_s1 else None
+                b_s1_sq = np.zeros((n_bnd, meta['nbands_s1']), dtype=np.float64) if ds_s1 else None
+                b_s1_cnt = np.zeros((n_bnd, meta['nbands_s1']), dtype=np.int64) if ds_s1 else None
+                b_s2_sums = np.zeros((n_bnd, meta['nbands_s2']), dtype=np.float64) if ds_s2 else None
+                b_s2_sq = np.zeros((n_bnd, meta['nbands_s2']), dtype=np.float64) if ds_s2 else None
+                b_s2_cnt = np.zeros((n_bnd, meta['nbands_s2']), dtype=np.int64) if ds_s2 else None
+                b_n_sums = np.zeros((n_bnd, meta['nbands_nisar']), dtype=np.float64) if ds_nisar else None
+                b_n_sq = np.zeros((n_bnd, meta['nbands_nisar']), dtype=np.float64) if ds_nisar else None
+                b_n_cnt = np.zeros((n_bnd, meta['nbands_nisar']), dtype=np.int64) if ds_nisar else None
+                b_cx_sum = np.zeros(n_bnd, dtype=np.float64)
+                b_cy_sum = np.zeros(n_bnd, dtype=np.float64)
+                b_px_cnt = np.zeros(n_bnd, dtype=np.int64)
+
+                for (x, y, xsize, ysize) in tile_coords:
                     sub_seg = safe_read_tile(seg_ds, x, y, xsize, ysize, band_idx=1, dtype=np.int32)
-                    foot_arr = safe_read_tile(foot_ds, x, y, xsize, ysize, band_idx=1, dtype=np.uint8)
-                    sub_seg[foot_arr == 0] = 0
-
-                    u_all, inv_arr = np.unique(sub_seg, return_inverse=True)
-                    has_zero = (len(u_all) > 0 and u_all[0] == 0)
-                    offset = 1 if has_zero else 0
-                    u_sids = u_all[offset:]
-
-                    if len(u_sids) == 0:
-                        batch_queue.put({
-                            'empty': True,
-                            'x': x, 'y': y, 'xsize': xsize, 'ysize': ysize,
-                            'tile_cnt': tile_cnt
-                        })
+                    if foot_ds is not None:
+                        foot_arr = safe_read_tile(foot_ds, x, y, xsize, ysize, band_idx=1, dtype=np.uint8)
+                        sub_seg[foot_arr == 0] = 0
+                    flat_seg = sub_seg.ravel().astype(np.int64)
+                    in_bnd = np.isin(flat_seg, boundary_sids_arr)
+                    if not np.any(in_bnd):
                         continue
+                    flat_idx = np.full(flat_seg.shape, n_bnd, dtype=np.int64)
+                    bnd_pos = np.searchsorted(boundary_sids_arr, flat_seg[in_bnd])
+                    flat_idx[in_bnd] = bnd_pos
 
-                    flat_inv = inv_arr.ravel()
-                    counts = np.bincount(flat_inv)
-                    valid_counts = np.maximum(counts[offset:], 1)
+                    yy, xx = np.indices((ysize, xsize), dtype=np.float64)
+                    b_px_cnt += np.bincount(bnd_pos, minlength=n_bnd)
+                    b_cx_sum += np.bincount(bnd_pos, weights=(xx.ravel()[in_bnd] + x), minlength=n_bnd)
+                    b_cy_sum += np.bincount(bnd_pos, weights=(yy.ravel()[in_bnd] + y), minlength=n_bnd)
 
-                    # Vectorized centroids via local bincount
-                    yy, xx = np.indices((ysize, xsize), dtype=np.float32)
-                    sum_y = np.bincount(flat_inv, weights=yy.ravel())[offset:]
-                    sum_x = np.bincount(flat_inv, weights=xx.ravel())[offset:]
-                    cy_arr = (sum_y / valid_counts) + y
-                    cx_arr = (sum_x / valid_counts) + x
-                    mx_arr = gt[0] + cx_arr * gt[1] + cy_arr * gt[2]
-                    my_arr = gt[3] + cx_arr * gt[4] + cy_arr * gt[5]
-                    lons, lats = transformer_to_wgs84.transform(mx_arr, my_arr)
-                    latlons = np.column_stack([lats, lons]).astype(np.float32)
-                    b_ll = torch.from_numpy(latlons)
+                    self._accumulate_tile_stats(
+                        flat_idx=flat_idx, minlength=n_bnd + 1,
+                        x=x, y=y, xsize=xsize, ysize=ysize,
+                        ds_s1=ds_s1, ds_s2=ds_s2, ds_nisar=ds_nisar, meta=meta,
+                        s1_sums=b_s1_sums, s1_sq=b_s1_sq, s1_cnt=b_s1_cnt,
+                        s2_sums=b_s2_sums, s2_sq=b_s2_sq, s2_cnt=b_s2_cnt,
+                        nisar_sums=b_n_sums, nisar_sq=b_n_sq, nisar_cnt=b_n_cnt,
+                    )
 
-                    s1_means = None
-                    s1_stds = None
-                    b_s1 = None
-                    if ds_s1:
-                        s1_tile = safe_read_tile(ds_s1, x, y, xsize, ysize)
-                        if s1_tile.ndim == 2: s1_tile = s1_tile[np.newaxis, ...]
-                        s1_tile_lin = np.where(
-                            np.abs(s1_tile) > 1e-5,
-                            np.power(10.0, np.clip(s1_tile, -45.0, 15.0) / 10.0),
-                            1e-4
+                cx_bnd = b_cx_sum / np.maximum(b_px_cnt, 1)
+                cy_bnd = b_cy_sum / np.maximum(b_px_cnt, 1)
+                mx_bnd = gt[0] + cx_bnd * gt[1] + cy_bnd * gt[2]
+                my_bnd = gt[3] + cx_bnd * gt[4] + cy_bnd * gt[5]
+                lons_b, lats_b = transformer_to_wgs84.transform(mx_bnd, my_bnd)
+                latlons_bnd = np.column_stack([lats_b, lons_b]).astype(np.float32)
+
+                X_bnd, fnames_bnd = self._compute_feature_matrix_from_accumulators(
+                    n_objs=n_bnd, latlons=latlons_bnd, meta=meta,
+                    extractor=extractor, device=device,
+                    s1_sums=b_s1_sums, s1_sq=b_s1_sq, s1_cnt=b_s1_cnt,
+                    s2_sums=b_s2_sums, s2_sq=b_s2_sq, s2_cnt=b_s2_cnt,
+                    nisar_sums=b_n_sums, nisar_sq=b_n_sq, nisar_cnt=b_n_cnt,
+                    include_presto_nisar=include_presto_nisar,
+                    aggregate_monthly=use_monthly_agg,
+                    batch_size=256,
+                )
+                bnd_cls, bnd_conf, bnd_ent, bnd_mar = _align_and_predict(X_bnd, fnames_bnd)
+
+            total_segments_classified = int(n_bnd)
+            t_infer_start = time.time()
+            print(f"    [Pass 2/2] Running asynchronous tile inference ({total_tiles} tiles of {tile_size}x{tile_size} px)...")
+
+            batch_queue = queue.Queue(maxsize=2)
+            producer_error = [None]
+
+            def _tile_producer_worker():
+                try:
+                    for idx, (x, y, xsize, ysize) in enumerate(tile_coords):
+                        if producer_error[0] is not None:
+                            break
+                        tile_cnt = idx + 1
+                        sub_seg = safe_read_tile(seg_ds, x, y, xsize, ysize, band_idx=1, dtype=np.int32)
+                        if foot_ds is not None:
+                            foot_arr = safe_read_tile(foot_ds, x, y, xsize, ysize, band_idx=1, dtype=np.uint8)
+                            sub_seg[foot_arr == 0] = 0
+                        else:
+                            foot_arr = (sub_seg > 0).astype(np.uint8)
+
+                        u_all, inv_raw = np.unique(sub_seg, return_inverse=True)
+                        inv_2d = np.asarray(inv_raw).reshape(ysize, xsize)
+                        flat_inv = inv_2d.ravel()
+                        is_bnd_u = np.isin(u_all, boundary_sids_arr) if n_bnd > 0 else np.zeros(len(u_all), dtype=bool)
+                        is_int_u = (u_all > 0) & (~is_bnd_u)
+                        int_u_indices = np.where(is_int_u)[0]
+                        u_int_sids = u_all[int_u_indices]
+                        has_any_valid = (len(u_int_sids) > 0) or bool(np.any(is_bnd_u))
+
+                        if not has_any_valid:
+                            batch_queue.put({
+                                'empty': True,
+                                'x': x, 'y': y, 'xsize': xsize, 'ysize': ysize,
+                                'tile_cnt': tile_cnt, 'foot_arr': foot_arr
+                            })
+                            continue
+
+                        n_int = len(u_int_sids)
+                        latlons_int = None
+                        t_s1_sums = t_s1_sq = t_s1_cnt = None
+                        t_s2_sums = t_s2_sq = t_s2_cnt = None
+                        t_n_sums = t_n_sq = t_n_cnt = None
+
+                        if n_int > 0:
+                            u_to_int = np.full(len(u_all), n_int, dtype=np.int64)
+                            u_to_int[int_u_indices] = np.arange(n_int, dtype=np.int64)
+                            flat_int_idx = u_to_int[flat_inv]
+                            in_int_px = flat_int_idx < n_int
+
+                            cnt_int = np.maximum(np.bincount(flat_int_idx[in_int_px], minlength=n_int), 1)
+                            yy, xx = np.indices((ysize, xsize), dtype=np.float32)
+                            sum_y = np.bincount(flat_int_idx[in_int_px], weights=yy.ravel()[in_int_px], minlength=n_int)
+                            sum_x = np.bincount(flat_int_idx[in_int_px], weights=xx.ravel()[in_int_px], minlength=n_int)
+                            cy_arr = (sum_y / cnt_int) + y
+                            cx_arr = (sum_x / cnt_int) + x
+                            mx_arr = gt[0] + cx_arr * gt[1] + cy_arr * gt[2]
+                            my_arr = gt[3] + cx_arr * gt[4] + cy_arr * gt[5]
+                            lons, lats = transformer_to_wgs84.transform(mx_arr, my_arr)
+                            latlons_int = np.column_stack([lats, lons]).astype(np.float32)
+
+                            t_s1_sums = np.zeros((n_int, meta['nbands_s1']), dtype=np.float64) if ds_s1 else None
+                            t_s1_sq = np.zeros((n_int, meta['nbands_s1']), dtype=np.float64) if ds_s1 else None
+                            t_s1_cnt = np.zeros((n_int, meta['nbands_s1']), dtype=np.int64) if ds_s1 else None
+                            t_s2_sums = np.zeros((n_int, meta['nbands_s2']), dtype=np.float64) if ds_s2 else None
+                            t_s2_sq = np.zeros((n_int, meta['nbands_s2']), dtype=np.float64) if ds_s2 else None
+                            t_s2_cnt = np.zeros((n_int, meta['nbands_s2']), dtype=np.int64) if ds_s2 else None
+                            t_n_sums = np.zeros((n_int, meta['nbands_nisar']), dtype=np.float64) if ds_nisar else None
+                            t_n_sq = np.zeros((n_int, meta['nbands_nisar']), dtype=np.float64) if ds_nisar else None
+                            t_n_cnt = np.zeros((n_int, meta['nbands_nisar']), dtype=np.int64) if ds_nisar else None
+
+                            self._accumulate_tile_stats(
+                                flat_idx=flat_int_idx, minlength=n_int + 1,
+                                x=x, y=y, xsize=xsize, ysize=ysize,
+                                ds_s1=ds_s1, ds_s2=ds_s2, ds_nisar=ds_nisar, meta=meta,
+                                s1_sums=t_s1_sums, s1_sq=t_s1_sq, s1_cnt=t_s1_cnt,
+                                s2_sums=t_s2_sums, s2_sq=t_s2_sq, s2_cnt=t_s2_cnt,
+                                nisar_sums=t_n_sums, nisar_sq=t_n_sq, nisar_cnt=t_n_cnt,
+                            )
+
+                        batch_queue.put({
+                            'empty': False,
+                            'x': x, 'y': y, 'xsize': xsize, 'ysize': ysize,
+                            'tile_cnt': tile_cnt,
+                            'u_all': u_all, 'inv_arr': inv_2d,
+                            'is_bnd_u': is_bnd_u, 'int_u_indices': int_u_indices,
+                            'n_int': n_int, 'foot_arr': foot_arr, 'latlons_int': latlons_int,
+                            's1_sums': t_s1_sums, 's1_sq': t_s1_sq, 's1_cnt': t_s1_cnt,
+                            's2_sums': t_s2_sums, 's2_sq': t_s2_sq, 's2_cnt': t_s2_cnt,
+                            'n_sums': t_n_sums, 'n_sq': t_n_sq, 'n_cnt': t_n_cnt,
+                        })
+                    batch_queue.put(None)
+                except Exception as e:
+                    producer_error[0] = e
+                    batch_queue.put(None)
+
+            producer_thread = threading.Thread(target=_tile_producer_worker, daemon=True)
+            producer_thread.start()
+
+            while True:
+                item = batch_queue.get()
+                if item is None:
+                    batch_queue.task_done()
+                    break
+
+                x, y, xsize, ysize = item['x'], item['y'], item['xsize'], item['ysize']
+                tile_cnt = item['tile_cnt']
+
+                if item['empty']:
+                    ds_cls.GetRasterBand(1).WriteArray(np.zeros((ysize, xsize), dtype=np.int32), x, y)
+                    ds_conf.GetRasterBand(1).WriteArray(np.zeros((ysize, xsize), dtype=np.float32), x, y)
+                    ds_ent.GetRasterBand(1).WriteArray(np.full((ysize, xsize), -1.0, dtype=np.float32), x, y)
+                    ds_mar.GetRasterBand(1).WriteArray(np.full((ysize, xsize), -1.0, dtype=np.float32), x, y)
+                    if tile_cnt % 25 == 0 or tile_cnt == total_tiles:
+                        elapsed = time.time() - t_infer_start
+                        rate = tile_cnt / elapsed if elapsed > 0 else 0
+                        eta_sec = (total_tiles - tile_cnt) / rate if rate > 0 else 0
+                        eta_str = f"{int(eta_sec//60)}m {int(eta_sec%60):02d}s"
+                        sys.stdout.write(
+                            f"\r    [INFERENCE] Tile {tile_cnt}/{total_tiles} ({(tile_cnt/total_tiles*100):.1f}%) | "
+                            f"Objects: {total_segments_classified:,} | Time: {int(elapsed//60)}m {int(elapsed%60):02d}s | ETA: {eta_str}  "
                         )
-                        s1_means = np.zeros((len(u_sids), nbands_s1), dtype=np.float32)
-                        s1_stds = np.zeros((len(u_sids), nbands_s1), dtype=np.float32)
-                        for b in range(nbands_s1):
-                            b_lin = s1_tile_lin[b].ravel()
-                            sums_lin = np.bincount(flat_inv, weights=b_lin)
-                            sq_sums_lin = np.bincount(flat_inv, weights=b_lin ** 2)
-                            m_lin = sums_lin[offset:] / valid_counts
-                            v_lin = (sq_sums_lin[offset:] / valid_counts) - (m_lin ** 2)
-                            std_lin = np.sqrt(np.maximum(v_lin, 0.0))
-                            s1_means[:, b] = (10.0 * np.log10(np.maximum(m_lin, 1e-4))).astype(np.float32)
-                            s1_stds[:, b] = (std_lin / (m_lin + 1e-6)).astype(np.float32)
+                        sys.stdout.flush()
+                    batch_queue.task_done()
+                    continue
 
-                        s1_profiles = np.zeros((len(u_sids), num_dates_s1, 2), dtype=np.float32)
-                        for d in range(num_dates_s1):
-                            s1_profiles[:, d, 0] = (s1_means[:, num_dates_s1 + d] + 25.0) / 25.0
-                            s1_profiles[:, d, 1] = (s1_means[:, d] + 25.0) / 25.0
-                        b_s1 = torch.from_numpy(s1_profiles)
+                u_all = item['u_all']
+                inv_arr = item['inv_arr']
+                is_bnd_u = item['is_bnd_u']
+                int_u_indices = item['int_u_indices']
+                n_int = item['n_int']
+                foot_arr = item['foot_arr']
 
-                    s2_means = None
-                    s2_stds = None
-                    b_s2 = None
-                    if ds_s2:
-                        s2_tile = safe_read_tile(ds_s2, x, y, xsize, ysize)
-                        if s2_tile.ndim == 2: s2_tile = s2_tile[np.newaxis, ...]
-                        if needs_s2_boa_offset:
-                            s2_tile = np.where(s2_tile > 0, np.maximum(1.0, s2_tile - 1000.0), 0.0)
-                        s2_means = np.zeros((len(u_sids), nbands_s2), dtype=np.float32)
-                        s2_stds = np.zeros((len(u_sids), nbands_s2), dtype=np.float32)
-                        for b in range(nbands_s2):
-                            b_vals = s2_tile[b].ravel()
-                            sums = np.bincount(flat_inv, weights=b_vals)
-                            sq_sums = np.bincount(flat_inv, weights=b_vals ** 2)
-                            m_s2 = sums[offset:] / valid_counts
-                            v_s2 = (sq_sums[offset:] / valid_counts) - (m_s2 ** 2)
-                            s2_means[:, b] = m_s2
-                            s2_stds[:, b] = np.sqrt(np.maximum(v_s2, 0.0)).astype(np.float32)
+                lut_pred = np.zeros(len(u_all), dtype=np.int32)
+                lut_conf = np.zeros(len(u_all), dtype=np.float32)
+                lut_ent = np.full(len(u_all), -1.0, dtype=np.float32)
+                lut_mar = np.full(len(u_all), -1.0, dtype=np.float32)
 
-                        s2_profiles = np.zeros((len(u_sids), num_dates_s2, 9), dtype=np.float32)
-                        for d in range(num_dates_s2):
-                            for band_idx in range(9):
-                                s2_profiles[:, d, band_idx] = s2_means[:, d * 9 + band_idx] / 10000.0
-                        b_s2 = torch.from_numpy(s2_profiles)
+                if np.any(is_bnd_u):
+                    b_pos = np.searchsorted(boundary_sids_arr, u_all[is_bnd_u])
+                    lut_pred[is_bnd_u] = bnd_cls[b_pos]
+                    lut_conf[is_bnd_u] = bnd_conf[b_pos]
+                    lut_ent[is_bnd_u] = bnd_ent[b_pos]
+                    lut_mar[is_bnd_u] = bnd_mar[b_pos]
 
-                    nisar_means = None
-                    nisar_stds = None
-                    b_nisar = None
-                    if ds_nisar:
-                        nisar_tile = safe_read_tile(ds_nisar, x, y, xsize, ysize)
-                        if nisar_tile.ndim == 2: nisar_tile = nisar_tile[np.newaxis, ...]
-                        nisar_means = np.zeros((len(u_sids), nbands_nisar), dtype=np.float32)
-                        nisar_stds = np.zeros((len(u_sids), nbands_nisar), dtype=np.float32)
-                        for b in range(nbands_nisar):
-                            b_mod = b % nisar_bpd
-                            b_arr = nisar_tile[b]
-                            if b_mod in (0, 1):
-                                if nisar_is_db or np.any(b_arr < -0.5):
-                                    b_vals = np.where(
-                                        np.abs(b_arr) > 1e-5,
-                                        np.power(10.0, np.clip(b_arr, -45.0, 15.0) / 10.0),
-                                        1e-4
-                                    ).ravel()
-                                else:
-                                    b_vals = np.where(b_arr > 1e-6, np.clip(b_arr, 1e-6, 10.0), 1e-4).ravel()
-                                sums_n = np.bincount(flat_inv, weights=b_vals)
-                                sq_sums_n = np.bincount(flat_inv, weights=b_vals ** 2)
-                                m_n = sums_n[offset:] / valid_counts
-                                v_n = np.maximum(0.0, (sq_sums_n[offset:] / valid_counts) - (m_n ** 2))
-                                sd_n = np.sqrt(v_n)
-                                nisar_means[:, b] = (10.0 * np.log10(np.maximum(m_n, 1e-4))).astype(np.float32)
-                                nisar_stds[:, b] = (sd_n / (m_n + 1e-6)).astype(np.float32)
-                            else:
-                                b_vals = b_arr.ravel()
-                                sums_n = np.bincount(flat_inv, weights=b_vals)
-                                sq_sums_n = np.bincount(flat_inv, weights=b_vals ** 2)
-                                m_n = sums_n[offset:] / valid_counts
-                                v_n = np.maximum(0.0, (sq_sums_n[offset:] / valid_counts) - (m_n ** 2))
-                                nisar_means[:, b] = m_n.astype(np.float32)
-                                nisar_stds[:, b] = np.sqrt(v_n).astype(np.float32)
-
-                        nisar_profiles = np.zeros((len(u_sids), num_dates_nisar, 2), dtype=np.float32)
-                        for d in range(num_dates_nisar):
-                            nisar_profiles[:, d, 0] = (nisar_means[:, d * nisar_bpd] + 25.0) / 25.0
-                            nisar_profiles[:, d, 1] = (nisar_means[:, d * nisar_bpd + 1] + 25.0) / 25.0
-                        b_nisar = torch.from_numpy(nisar_profiles)
-
-                    # Physical indices with intra-object variance / texture features
-                    phys_indices, _ = compute_vegetation_and_sar_indices(
-                        s1_means, s2_means, num_dates_s1, num_dates_s2,
-                        s1_stds=s1_stds, s2_stds=s2_stds,
-                        nisar_means=nisar_means, num_dates_nisar=num_dates_nisar,
-                        nisar_stds=nisar_stds, nisar_bands_per_date=nisar_bpd
+                if n_int > 0:
+                    X_tile, fnames_tile = self._compute_feature_matrix_from_accumulators(
+                        n_objs=n_int, latlons=item['latlons_int'], meta=meta,
+                        extractor=extractor, device=device,
+                        s1_sums=item['s1_sums'], s1_sq=item['s1_sq'], s1_cnt=item['s1_cnt'],
+                        s2_sums=item['s2_sums'], s2_sq=item['s2_sq'], s2_cnt=item['s2_cnt'],
+                        nisar_sums=item['n_sums'], nisar_sq=item['n_sq'], nisar_cnt=item['n_cnt'],
+                        include_presto_nisar=include_presto_nisar,
+                        aggregate_monthly=use_monthly_agg,
+                        batch_size=4096,
                     )
+                    preds, confs, entropies, margins = _align_and_predict(X_tile, fnames_tile)
+                    lut_pred[int_u_indices] = preds
+                    lut_conf[int_u_indices] = confs
+                    lut_ent[int_u_indices] = entropies
+                    lut_mar[int_u_indices] = margins
+                    total_segments_classified += n_int
 
-                    batch_queue.put({
-                        'empty': False,
-                        'x': x, 'y': y, 'xsize': xsize, 'ysize': ysize,
-                        'tile_cnt': tile_cnt,
-                        'u_all': u_all, 'inv_arr': inv_arr, 'offset': offset,
-                        'u_sids': u_sids, 'foot_arr': foot_arr,
-                        'b_ll': b_ll, 'b_s1': b_s1, 'b_s2': b_s2, 'b_nisar': b_nisar,
-                        's1_means': s1_means, 's2_means': s2_means, 'nisar_means': nisar_means,
-                        'phys_indices': phys_indices
-                    })
-                batch_queue.put(None)
-            except Exception as e:
-                producer_error[0] = e
-                batch_queue.put(None)
+                pred_arr = lut_pred[inv_arr]
+                prob_arr = lut_conf[inv_arr]
+                ent_arr = lut_ent[inv_arr]
+                mar_arr = lut_mar[inv_arr]
 
-        producer_thread = threading.Thread(target=_tile_producer_worker, daemon=True)
-        producer_thread.start()
+                pred_arr[foot_arr == 0] = 0
+                prob_arr[foot_arr == 0] = 0.0
+                ent_arr[foot_arr == 0] = -1.0
+                mar_arr[foot_arr == 0] = -1.0
 
-        while True:
-            item = batch_queue.get()
-            if item is None:
+                ds_cls.GetRasterBand(1).WriteArray(pred_arr, x, y)
+                ds_conf.GetRasterBand(1).WriteArray(prob_arr, x, y)
+                ds_ent.GetRasterBand(1).WriteArray(ent_arr, x, y)
+                ds_mar.GetRasterBand(1).WriteArray(mar_arr, x, y)
+
+                elapsed = time.time() - t_infer_start
+                rate = tile_cnt / elapsed if elapsed > 0 else 0
+                eta_sec = (total_tiles - tile_cnt) / rate if rate > 0 else 0
+                eta_str = f"{int(eta_sec//60)}m {int(eta_sec%60):02d}s"
+                sys.stdout.write(
+                    f"\r    [INFERENCE] Tile {tile_cnt}/{total_tiles} ({(tile_cnt/total_tiles*100):.1f}%) | "
+                    f"Objects: {total_segments_classified:,} | Time: {int(elapsed//60)}m {int(elapsed%60):02d}s | ETA: {eta_str}  "
+                )
+                sys.stdout.flush()
+
                 batch_queue.task_done()
-                break
 
-            x = item['x']
-            y = item['y']
-            xsize = item['xsize']
-            ysize = item['ysize']
-            tile_cnt = item['tile_cnt']
+            producer_thread.join()
+            if HAS_TORCH and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            if producer_error[0] is not None:
+                raise producer_error[0]
 
-            if item['empty']:
-                if tile_cnt % 25 == 0 or tile_cnt == total_tiles:
-                    elapsed = time.time() - t_infer_start
-                    rate = tile_cnt / elapsed if elapsed > 0 else 0
-                    eta_sec = (total_tiles - tile_cnt) / rate if rate > 0 else 0
-                    eta_str = f"{int(eta_sec//60)}m {int(eta_sec%60):02d}s"
-                    sys.stdout.write(
-                        f"\r    [INFERENCE] Tile {tile_cnt}/{total_tiles} ({(tile_cnt/total_tiles*100):.1f}%) | "
-                        f"Objects: {total_segments_classified:,} | Time: {int(elapsed//60)}m {int(elapsed%60):02d}s | ETA: {eta_str}  "
-                    )
-                    sys.stdout.flush()
-                batch_queue.task_done()
-                continue
+            ds_cls.FlushCache()
+            ds_conf.FlushCache()
+            ds_ent.FlushCache()
+            ds_mar.FlushCache()
+        finally:
+            ds_nisar = None
+            ds_s2 = None
+            ds_s1 = None
+            foot_ds = None
+            seg_ds = None
+            ds_cls = None
+            ds_conf = None
+            ds_ent = None
+            ds_mar = None
 
-            u_all = item['u_all']
-            inv_arr = item['inv_arr']
-            offset = item['offset']
-            u_sids = item['u_sids']
-            foot_arr = item['foot_arr']
-            s1_means = item['s1_means']
-            s2_means = item['s2_means']
-            nisar_means = item.get('nisar_means')
-            phys_indices = item['phys_indices']
-
-            b_ll = item['b_ll'].to(device, non_blocking=True)
-            b_s1 = item['b_s1'].to(device, non_blocking=True) if item['b_s1'] is not None else None
-            b_s2 = item['b_s2'].to(device, non_blocking=True) if item['b_s2'] is not None else None
-            b_nisar = item['b_nisar'].to(device, non_blocking=True) if item.get('b_nisar') is not None else None
-
-            embs_s1 = extractor.get_s1_embeddings(b_s1, b_ll, month_tensor_s1) if b_s1 is not None else None
-            embs_s2 = extractor.get_s2_embeddings(b_s2, b_ll, month_tensor_s2) if b_s2 is not None else None
-            embs_nisar = extractor.get_s1_embeddings(b_nisar, b_ll, month_tensor_nisar) if b_nisar is not None else None
-            embs_joint = extractor.get_joint_embeddings(
-                b_s1, b_s2, b_ll, month_tensor_joint, s1_doys=s1_doys, s2_doys=s2_doys
-            )
-
-            feat_blocks = []
-            if s1_means is not None: feat_blocks.append(s1_means)
-            if s2_means is not None: feat_blocks.append(s2_means)
-            if nisar_means is not None: feat_blocks.append(nisar_means)
-            if phys_indices.shape[1] > 0: feat_blocks.append(phys_indices)
-            if embs_joint is not None: feat_blocks.append(embs_joint)
-            if embs_s1 is not None: feat_blocks.append(embs_s1)
-            if embs_s2 is not None: feat_blocks.append(embs_s2)
-            if embs_nisar is not None: feat_blocks.append(embs_nisar)
-
-            X_tile = np.hstack(feat_blocks)
-            X_tile_scaled = scaler.transform(X_tile)
-            raw_probs = clf.predict_proba(X_tile_scaled)
-
-            corr_probs = raw_probs * priors_arr
-            corr_probs = corr_probs / np.sum(corr_probs, axis=1, keepdims=True)
-
-            preds = clf.classes_[np.argmax(corr_probs, axis=1)]
-            confs = np.max(corr_probs, axis=1)
-
-            # Normalized Shannon Entropy
-            n_classes = len(clf.classes_)
-            log_k = np.log(max(n_classes, 2))
-            entropies = -np.sum(corr_probs * np.log(corr_probs + 1e-12), axis=1) / log_k
-            entropies = np.clip(entropies, 0.0, 1.0)
-
-            # Confidence Margin
-            if n_classes > 1:
-                part_probs = np.partition(corr_probs, -2, axis=1)
-                margins = part_probs[:, -1] - part_probs[:, -2]
-            else:
-                margins = np.ones_like(confs)
-
-            # Fast O(1) Local Compact LUT Remapping
-            lut_pred = np.zeros(len(u_all), dtype=np.int32)
-            lut_conf = np.zeros(len(u_all), dtype=np.float32)
-            lut_ent = np.zeros(len(u_all), dtype=np.float32)
-            lut_mar = np.zeros(len(u_all), dtype=np.float32)
-
-            lut_pred[offset:] = preds
-            lut_conf[offset:] = confs
-            lut_ent[offset:] = entropies
-            lut_mar[offset:] = margins
-
-            pred_arr = lut_pred[inv_arr]
-            prob_arr = lut_conf[inv_arr]
-            ent_arr = lut_ent[inv_arr]
-            mar_arr = lut_mar[inv_arr]
-
-            pred_arr[foot_arr == 0] = 0
-            prob_arr[foot_arr == 0] = 0
-            ent_arr[foot_arr == 0] = 0
-            mar_arr[foot_arr == 0] = 0
-
-            ds_cls.GetRasterBand(1).WriteArray(pred_arr, x, y)
-            ds_conf.GetRasterBand(1).WriteArray(prob_arr, x, y)
-            ds_ent.GetRasterBand(1).WriteArray(ent_arr, x, y)
-            ds_mar.GetRasterBand(1).WriteArray(mar_arr, x, y)
-
-            total_segments_classified += len(u_sids)
-
-            elapsed = time.time() - t_infer_start
-            rate = tile_cnt / elapsed if elapsed > 0 else 0
-            eta_sec = (total_tiles - tile_cnt) / rate if rate > 0 else 0
-            eta_str = f"{int(eta_sec//60)}m {int(eta_sec%60):02d}s"
-            sys.stdout.write(
-                f"\r    [INFERENCE] Tile {tile_cnt}/{total_tiles} ({(tile_cnt/total_tiles*100):.1f}%) | "
-                f"Objects: {total_segments_classified:,} | Time: {int(elapsed//60)}m {int(elapsed%60):02d}s | ETA: {eta_str}  "
-            )
-            sys.stdout.flush()
-
-            batch_queue.task_done()
-
-        producer_thread.join()
-        if HAS_TORCH and torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        if producer_error[0] is not None:
-            raise producer_error[0]
-
-        ds_cls.FlushCache()
-        ds_conf.FlushCache()
-        ds_ent.FlushCache()
-        ds_mar.FlushCache()
-        ds_cls = None
-        ds_conf = None
-        ds_ent = None
-        ds_mar = None
         total_time_min = (time.time() - t_infer_start) / 60.0
         print(f"\n    [INFERENCE COMPLETE] Successfully classified {total_segments_classified:,} objects across {total_tiles} tiles in {total_time_min:.1f} minutes.")
         print(f"    Raw classification saved: {self.class_tif}")
@@ -4173,7 +4909,15 @@ class ProcessingPipelineS1S2:
     # --- Stage 7: Apply Agricultural & Footprint Masks ---
     def stage_7_mask_classification(self, force_recompute=False):
         stage = 7
-        if self.masked_class.exists() and self.masked_conf.exists() and self.masked_entropy.exists() and not force_recompute:
+        if (
+            self.masked_class.exists()
+            and self.masked_conf.exists()
+            and self.masked_entropy.exists()
+            and self.masked_margin.exists()
+            and not force_recompute
+            and not self.overwrite
+            and not self._is_artifact_stale(self.masked_class, [self.class_tif, self.footprint_mask, self.agri_mask])
+        ):
             print(f"[Stage {stage}/{self.total_stages}] Masked outputs already exist, skipping.")
             return
 
@@ -4197,124 +4941,132 @@ class ProcessingPipelineS1S2:
         mask_tif = self.agri_mask
         ds_mask = None
         temp_mask_vrt = None
-        if mask_tif and mask_tif.exists():
-            print(f"    Warping country agricultural mask to match classification raster bounds...")
-            minx = gt[0]
-            maxy = gt[3]
-            maxx = minx + gt[1] * cols
-            miny = maxy + gt[5] * rows
-
-            temp_mask_vrt = str(self.masked_class).replace('.tif', '_mask_temp.vrt')
-            mask_opts = gdal.WarpOptions(
-                format='VRT',
-                outputBounds=(minx, miny, maxx, maxy),
-                width=cols,
-                height=rows,
-                dstSRS=proj,
-                resampleAlg=gdal.GRA_NearestNeighbour
-            )
-            ds_mask = gdal.Warp(temp_mask_vrt, str(mask_tif), options=mask_opts)
-            if not ds_mask:
-                print(f"    [WARNING] Failed to warp agricultural mask ({mask_tif}). Continuing without it.")
-            else:
-                print(f"    Applying country agricultural mask: {mask_tif.name}")
-        else:
-            print("    [INFO] Arable mask not found or not configured. Masking with data footprint only.")
-
-        ds_foot = gdal.Open(str(self.footprint_mask)) if (self.footprint_mask and self.footprint_mask.exists()) else None
-        ds_cls = gdal.Open(str(self.class_tif))
-        ds_conf = gdal.Open(str(self.conf_tif))
-        ds_ent = gdal.Open(str(self.entropy_tif)) if self.entropy_tif.exists() else None
-        ds_mar = gdal.Open(str(self.margin_tif)) if self.margin_tif.exists() else None
-
-        driver = gdal.GetDriverByName('GTiff')
-        out_cls = driver.Create(str(self.masked_class), cols, rows, 1, gdal.GDT_Int32,
-                                options=get_gdal_creation_options(predictor=2))
-        out_cls.SetGeoTransform(gt)
-        out_cls.SetProjection(proj)
-        out_cls.GetRasterBand(1).SetNoDataValue(0)
-
-        out_conf = driver.Create(str(self.masked_conf), cols, rows, 1, gdal.GDT_Float32,
-                                 options=get_gdal_creation_options(predictor=3))
-        out_conf.SetGeoTransform(gt)
-        out_conf.SetProjection(proj)
-        out_conf.GetRasterBand(1).SetNoDataValue(0)
-
-        out_ent = driver.Create(str(self.masked_entropy), cols, rows, 1, gdal.GDT_Float32,
-                                options=get_gdal_creation_options(predictor=3))
-        out_ent.SetGeoTransform(gt)
-        out_ent.SetProjection(proj)
-        out_ent.GetRasterBand(1).SetNoDataValue(0)
-
-        out_mar = driver.Create(str(self.masked_margin), cols, rows, 1, gdal.GDT_Float32,
-                                options=get_gdal_creation_options(predictor=3))
-        out_mar.SetGeoTransform(gt)
-        out_mar.SetProjection(proj)
-        out_mar.GetRasterBand(1).SetNoDataValue(0)
-
-        tile_size = 4096
-        total_tiles = math.ceil(cols / tile_size) * math.ceil(rows / tile_size)
-        tile_cnt = 0
-
-        for y in range(0, rows, tile_size):
-            for x in range(0, cols, tile_size):
-                xsize = min(tile_size, cols - x)
-                ysize = min(tile_size, rows - y)
-
-                cls_arr = ds_cls.GetRasterBand(1).ReadAsArray(x, y, xsize, ysize)
-                conf_arr = ds_conf.GetRasterBand(1).ReadAsArray(x, y, xsize, ysize)
-                ent_arr = ds_ent.GetRasterBand(1).ReadAsArray(x, y, xsize, ysize) if ds_ent else np.zeros((ysize, xsize), dtype=np.float32)
-                mar_arr = ds_mar.GetRasterBand(1).ReadAsArray(x, y, xsize, ysize) if ds_mar else np.zeros((ysize, xsize), dtype=np.float32)
-
-                combined_mask = np.ones((ysize, xsize), dtype=bool)
-                if ds_foot:
-                    foot_arr = safe_read_tile(ds_foot, x, y, xsize, ysize, band_idx=1, dtype=np.uint8)
-                    combined_mask = combined_mask & (foot_arr > 0)
-
-                if ds_mask:
-                    mask_arr = safe_read_tile(ds_mask, x, y, xsize, ysize, band_idx=1, dtype=np.uint8)
-                    combined_mask = combined_mask & (mask_arr > 0)
-
-                cls_arr[~combined_mask] = 0
-                conf_arr[~combined_mask] = 0.0
-                ent_arr[~combined_mask] = 0.0
-                mar_arr[~combined_mask] = 0.0
-
-                out_cls.GetRasterBand(1).WriteArray(cls_arr, x, y)
-                out_conf.GetRasterBand(1).WriteArray(conf_arr, x, y)
-                out_ent.GetRasterBand(1).WriteArray(ent_arr, x, y)
-                out_mar.GetRasterBand(1).WriteArray(mar_arr, x, y)
-
-                tile_cnt += 1
-                if tile_cnt % 20 == 0 or tile_cnt == total_tiles:
-                    pct = (tile_cnt / total_tiles) * 100.0
-                    print(f"    [MASKING PROGRESS] {tile_cnt}/{total_tiles} tiles ({pct:.1f}%)", flush=True)
-
-        out_cls.GetRasterBand(1).FlushCache()
-        out_conf.GetRasterBand(1).FlushCache()
-        out_ent.GetRasterBand(1).FlushCache()
-        out_mar.GetRasterBand(1).FlushCache()
-
-        # Build multi-scale pyramids
-        print("    Building multi-scale pyramid overviews [2, 4, 8, 16, 32, 64]...")
+        ds_foot = ds_cls = ds_conf = ds_ent = ds_mar = None
+        out_cls = out_conf = out_ent = out_mar = None
         try:
-            out_cls.BuildOverviews('NEAREST', [2, 4, 8, 16, 32, 64])
-            out_conf.BuildOverviews('AVERAGE', [2, 4, 8, 16, 32, 64])
-            out_ent.BuildOverviews('AVERAGE', [2, 4, 8, 16, 32, 64])
-            out_mar.BuildOverviews('AVERAGE', [2, 4, 8, 16, 32, 64])
-        except Exception:
-            pass
+            if mask_tif and mask_tif.exists():
+                print(f"    Warping country agricultural mask to match classification raster bounds...")
+                minx = gt[0]
+                maxy = gt[3]
+                maxx = minx + gt[1] * cols
+                miny = maxy + gt[5] * rows
 
-        out_cls = None
-        out_conf = None
-        out_ent = None
-        out_mar = None
-        ds_cls = None
-        ds_conf = None
-        ds_ent = None
-        ds_mar = None
-        ds_foot = None
-        ds_mask = None
+                temp_mask_vrt = str(self.masked_class).replace('.tif', '_mask_temp.vrt')
+                mask_opts = gdal.WarpOptions(
+                    format='VRT',
+                    outputBounds=(minx, miny, maxx, maxy),
+                    width=cols,
+                    height=rows,
+                    dstSRS=proj,
+                    resampleAlg=gdal.GRA_NearestNeighbour
+                )
+                ds_mask = gdal.Warp(temp_mask_vrt, str(mask_tif), options=mask_opts)
+                if not ds_mask:
+                    print(f"    [WARNING] Failed to warp agricultural mask ({mask_tif}). Continuing without it.")
+                else:
+                    print(f"    Applying country agricultural mask: {mask_tif.name}")
+            else:
+                print("    [INFO] Arable mask not found or not configured. Masking with data footprint only.")
+
+            ds_foot = gdal.Open(str(self.footprint_mask)) if (self.footprint_mask and self.footprint_mask.exists()) else None
+            ds_cls = gdal.Open(str(self.class_tif))
+            ds_conf = gdal.Open(str(self.conf_tif))
+            ds_ent = gdal.Open(str(self.entropy_tif)) if self.entropy_tif.exists() else None
+            ds_mar = gdal.Open(str(self.margin_tif)) if self.margin_tif.exists() else None
+
+            driver = gdal.GetDriverByName('GTiff')
+            out_cls = driver.Create(str(self.masked_class), cols, rows, 1, gdal.GDT_Int32,
+                                    options=get_gdal_creation_options(predictor=2))
+            out_cls.SetGeoTransform(gt)
+            out_cls.SetProjection(proj)
+            out_cls.GetRasterBand(1).SetNoDataValue(0)
+
+            out_conf = driver.Create(str(self.masked_conf), cols, rows, 1, gdal.GDT_Float32,
+                                     options=get_gdal_creation_options(predictor=3))
+            out_conf.SetGeoTransform(gt)
+            out_conf.SetProjection(proj)
+            out_conf.GetRasterBand(1).SetNoDataValue(0.0)
+
+            out_ent = driver.Create(str(self.masked_entropy), cols, rows, 1, gdal.GDT_Float32,
+                                    options=get_gdal_creation_options(predictor=3))
+            out_ent.SetGeoTransform(gt)
+            out_ent.SetProjection(proj)
+            out_ent.GetRasterBand(1).SetNoDataValue(-1.0)
+
+            out_mar = driver.Create(str(self.masked_margin), cols, rows, 1, gdal.GDT_Float32,
+                                    options=get_gdal_creation_options(predictor=3))
+            out_mar.SetGeoTransform(gt)
+            out_mar.SetProjection(proj)
+            out_mar.GetRasterBand(1).SetNoDataValue(-1.0)
+
+            tile_size = 4096
+            total_tiles = math.ceil(cols / tile_size) * math.ceil(rows / tile_size)
+            tile_cnt = 0
+
+            for y in range(0, rows, tile_size):
+                for x in range(0, cols, tile_size):
+                    xsize = min(tile_size, cols - x)
+                    ysize = min(tile_size, rows - y)
+
+                    cls_arr = ds_cls.GetRasterBand(1).ReadAsArray(x, y, xsize, ysize)
+                    conf_arr = ds_conf.GetRasterBand(1).ReadAsArray(x, y, xsize, ysize)
+                    ent_arr = ds_ent.GetRasterBand(1).ReadAsArray(x, y, xsize, ysize) if ds_ent else np.full((ysize, xsize), -1.0, dtype=np.float32)
+                    mar_arr = ds_mar.GetRasterBand(1).ReadAsArray(x, y, xsize, ysize) if ds_mar else np.full((ysize, xsize), -1.0, dtype=np.float32)
+
+                    combined_mask = (cls_arr > 0)
+                    if ds_foot:
+                        foot_arr = safe_read_tile(ds_foot, x, y, xsize, ysize, band_idx=1, dtype=np.uint8)
+                        combined_mask = combined_mask & (foot_arr > 0)
+
+                    if ds_mask:
+                        mask_arr = safe_read_tile(ds_mask, x, y, xsize, ysize, band_idx=1, dtype=np.uint8)
+                        combined_mask = combined_mask & (mask_arr > 0)
+
+                    cls_arr[~combined_mask] = 0
+                    conf_arr[~combined_mask] = 0.0
+                    ent_arr[~combined_mask] = -1.0
+                    mar_arr[~combined_mask] = -1.0
+
+                    out_cls.GetRasterBand(1).WriteArray(cls_arr, x, y)
+                    out_conf.GetRasterBand(1).WriteArray(conf_arr, x, y)
+                    out_ent.GetRasterBand(1).WriteArray(ent_arr, x, y)
+                    out_mar.GetRasterBand(1).WriteArray(mar_arr, x, y)
+
+                    tile_cnt += 1
+                    if tile_cnt % 20 == 0 or tile_cnt == total_tiles:
+                        pct = (tile_cnt / total_tiles) * 100.0
+                        print(f"    [MASKING PROGRESS] {tile_cnt}/{total_tiles} tiles ({pct:.1f}%)", flush=True)
+
+            out_cls.GetRasterBand(1).FlushCache()
+            out_conf.GetRasterBand(1).FlushCache()
+            out_ent.GetRasterBand(1).FlushCache()
+            out_mar.GetRasterBand(1).FlushCache()
+
+            # Build multi-scale pyramids
+            print("    Building multi-scale pyramid overviews [2, 4, 8, 16, 32, 64]...")
+            try:
+                out_cls.BuildOverviews('NEAREST', [2, 4, 8, 16, 32, 64])
+                out_conf.BuildOverviews('AVERAGE', [2, 4, 8, 16, 32, 64])
+                out_ent.BuildOverviews('AVERAGE', [2, 4, 8, 16, 32, 64])
+                out_mar.BuildOverviews('AVERAGE', [2, 4, 8, 16, 32, 64])
+            except Exception:
+                pass
+        finally:
+            out_cls = None
+            out_conf = None
+            out_ent = None
+            out_mar = None
+            ds_cls = None
+            ds_conf = None
+            ds_ent = None
+            ds_mar = None
+            ds_foot = None
+            ds_mask = None
+            if temp_mask_vrt and os.path.exists(temp_mask_vrt):
+                try:
+                    os.remove(temp_mask_vrt)
+                except Exception:
+                    pass
         print(f"    [MASKING COMPLETE] Masked products created:")
         print(f"      - {self.masked_class}")
         print(f"      - {self.masked_conf}")
@@ -4361,20 +5113,26 @@ class ProcessingPipelineS1S2:
             xs = gdf_val_proj.geometry.centroid.x.values
             ys = gdf_val_proj.geometry.centroid.y.values
 
-        pxs = (inv_gt[0] + inv_gt[1] * xs + inv_gt[2] * ys).astype(int)
-        pys = (inv_gt[3] + inv_gt[4] * xs + inv_gt[5] * ys).astype(int)
+        pxs = np.floor(inv_gt[0] + inv_gt[1] * xs + inv_gt[2] * ys).astype(int)
+        pys = np.floor(inv_gt[3] + inv_gt[4] * xs + inv_gt[5] * ys).astype(int)
 
+        in_bounds_count = 0
         y_true = []
         y_pred = []
-        for cid, px, py in zip(gdf_val['crop_id'].values, pxs, pys):
-            if 0 <= px < cols and 0 <= py < rows:
-                val_arr = band_cls.ReadAsArray(int(px), int(py), 1, 1)
-                pred = int(val_arr[0, 0]) if val_arr is not None else 0
-                if pred > 0:
-                    y_true.append(cid)
-                    y_pred.append(pred)
-        ds = None
+        try:
+            for cid, px, py in zip(gdf_val['crop_id'].values, pxs, pys):
+                if 0 <= px < cols and 0 <= py < rows and int(cid) > 0:
+                    in_bounds_count += 1
+                    val_arr = band_cls.ReadAsArray(int(px), int(py), 1, 1)
+                    pred = int(val_arr[0, 0]) if val_arr is not None else 0
+                    if pred > 0:
+                        y_true.append(cid)
+                        y_pred.append(pred)
+        finally:
+            ds = None
 
+        coverage_pct = (100.0 * len(y_true) / in_bounds_count) if in_bounds_count > 0 else 0.0
+        print(f"    Validation Coverage: {coverage_pct:.1f}% ({len(y_true):,}/{in_bounds_count:,} in-bounds control points classified)")
         if not y_true:
             print("    [WARNING] No validation points fell on valid classified pixels.")
             return
@@ -4384,12 +5142,13 @@ class ProcessingPipelineS1S2:
 
         all_classes = np.unique(np.concatenate([y_true, y_pred]))
         cm = confusion_matrix(y_true, y_pred, labels=all_classes)
-        oa = float(np.trace(cm) / np.sum(cm))
+        cm_total = float(np.sum(cm))
+        oa = float(np.trace(cm) / cm_total) if cm_total > 0 else 0.0
 
         # Cohen's Kappa
         p_o = oa
-        p_e = float(np.sum(np.sum(cm, axis=0) * np.sum(cm, axis=1)) / (np.sum(cm) ** 2))
-        kappa = float((p_o - p_e) / (1.0 - p_e + 1e-9))
+        p_e = float(np.sum(np.sum(cm, axis=0) * np.sum(cm, axis=1)) / (cm_total ** 2)) if cm_total > 0 else 0.0
+        kappa = float((p_o - p_e) / (1.0 - p_e)) if abs(1.0 - p_e) > 1e-12 else np.nan
 
         precision, recall, f1, _ = precision_recall_fscore_support(y_true, y_pred, labels=all_classes, zero_division=0)
 
@@ -4425,9 +5184,9 @@ class ProcessingPipelineS1S2:
             except Exception:
                 pass
 
-        # Fallback to country priors.json if available
+        # Fallback to country priors.json only if shapefile lookup yielded no crop names
         country_priors_file = self.aux_dir / "shapefiles_samples" / self.country / "priors.json"
-        if country_priors_file.exists():
+        if not crop_name_map and country_priors_file.exists():
             try:
                 with open(country_priors_file, 'r', encoding='utf-8') as pf:
                     priors_data = json.load(pf)
@@ -4484,8 +5243,14 @@ class ProcessingPipelineS1S2:
         ws.cell(row=8, column=2).alignment = align_left
         ws.cell(row=8, column=2).border = thin_border
 
+        ws.cell(row=9, column=1, value="Validation Coverage (%)").font = regular_font
+        ws.cell(row=9, column=1).border = thin_border
+        ws.cell(row=9, column=2, value=f"{coverage_pct:.1f}%").font = regular_font
+        ws.cell(row=9, column=2).alignment = align_left
+        ws.cell(row=9, column=2).border = thin_border
+
         # Per-class table
-        r = 10
+        r = 11
         ws.cell(row=r, column=1, value="Per-Class Classification Accuracy").font = sub_font
         r += 1
         headers_pc = ["Class ID", "Crop Name", "Precision (User Acc)", "Recall (Prod Acc)", "F1-Score", "Validation Samples"]
@@ -4559,39 +5324,42 @@ class ProcessingPipelineS1S2:
                 cell.border = thin_border
                 cell.alignment = align_center
 
-        # Area estimation table (computed via memory-safe chunked tile iteration with per-row Web Mercator cos^2(lat) correction)
+        # Area estimation table (computed via memory-safe chunked tile iteration with exact ellipsoidal row area)
         class_counts_map = {}
         class_areas_ha_map = {}
-        resx = abs(gt[1])
-        resy = abs(gt[5])
-        nominal_px_ha = (resx * resy) / 10000.0
+        row_px_ha = compute_pixel_area_ha_per_row(gt, rows, ras_proj)
         ds_area = gdal.Open(str(target_tif), gdal.GA_ReadOnly)
         if ds_area is not None:
-            band_area = ds_area.GetRasterBand(1)
-            area_tile_sz = 4096
-            for ay in range(0, rows, area_tile_sz):
-                ays = min(area_tile_sz, rows - ay)
-                tile_px_ha = nominal_px_ha
-                try:
-                    y_merc = gt[3] + (ay + 0.5 * ays) * gt[5]
-                    if abs(y_merc) > 100000.0:
-                        tile_px_ha = nominal_px_ha / (math.cosh(y_merc / 6378137.0) ** 2)
-                except Exception:
-                    tile_px_ha = nominal_px_ha
-                for ax in range(0, cols, area_tile_sz):
-                    axs = min(area_tile_sz, cols - ax)
-                    blk = band_area.ReadAsArray(ax, ay, axs, ays)
-                    if blk is None:
-                        continue
-                    v_blk = blk[blk > 0]
-                    if v_blk.size > 0:
-                        u_b, c_b = np.unique(v_blk, return_counts=True)
-                        for uid_val, ucnt_val in zip(u_b, c_b):
-                            cid_int = int(uid_val)
-                            cnt_int = int(ucnt_val)
-                            class_counts_map[cid_int] = class_counts_map.get(cid_int, 0) + cnt_int
-                            class_areas_ha_map[cid_int] = class_areas_ha_map.get(cid_int, 0.0) + float(cnt_int) * tile_px_ha
-            ds_area = None
+            try:
+                band_area = ds_area.GetRasterBand(1)
+                area_tile_sz = 4096
+                for ay in range(0, rows, area_tile_sz):
+                    ays = min(area_tile_sz, rows - ay)
+                    row_w = row_px_ha[ay:ay + ays]
+                    for ax in range(0, cols, area_tile_sz):
+                        axs = min(area_tile_sz, cols - ax)
+                        blk = band_area.ReadAsArray(ax, ay, axs, ays)
+                        if blk is None:
+                            continue
+                        v_blk = blk[blk > 0]
+                        if v_blk.size > 0:
+                            u_b, c_b = np.unique(v_blk, return_counts=True)
+                            if len(u_b) <= 64:
+                                for uid_val, ucnt_val in zip(u_b, c_b):
+                                    cid_int = int(uid_val)
+                                    row_cnts = np.count_nonzero(blk == uid_val, axis=1)
+                                    ha_add = float(np.dot(row_cnts, row_w))
+                                    class_counts_map[cid_int] = class_counts_map.get(cid_int, 0) + int(ucnt_val)
+                                    class_areas_ha_map[cid_int] = class_areas_ha_map.get(cid_int, 0.0) + ha_add
+                            else:
+                                mean_w = float(np.mean(row_w))
+                                for uid_val, ucnt_val in zip(u_b, c_b):
+                                    cid_int = int(uid_val)
+                                    cnt_int = int(ucnt_val)
+                                    class_counts_map[cid_int] = class_counts_map.get(cid_int, 0) + cnt_int
+                                    class_areas_ha_map[cid_int] = class_areas_ha_map.get(cid_int, 0.0) + float(cnt_int) * mean_w
+            finally:
+                ds_area = None
 
         if class_counts_map:
             unique_cls = np.array(sorted(class_counts_map.keys()), dtype=np.int32)
@@ -4738,30 +5506,40 @@ def main():
     parser.add_argument('-t', '--track', default=None, help="Track/orbit identifier, e.g. NL/orbit_88, PT/orbit_147, PL/orbit_12")
     parser.add_argument('-c', '--country', default=None, help="Country code, e.g. PT, NL, PL (processes all orbits sequentially)")
     parser.add_argument('--stage', default=None, help="Stage to run: 'A' (all 1-8), or single stage '1'..'8' (legacy '0'..'7' supported)")
+    parser.add_argument('--classifier', default='mlpxgb_presto', choices=['mlpxgb_presto', 'mlpxgb_presto_s1s2', 's1s2', 'mlp', 'xgb'], help="Classifier architecture (default: mlpxgb_presto)")
     parser.add_argument('--seg_mode', default='slic', choices=['sam', 'slic', 'lpis'], help="Segmentation mode (default: slic)")
     parser.add_argument('--mlp_weight', type=_parse_mlp_weight, default='auto', help="Weight of MLP in fusion ensemble: 'auto' (default, calibrates w, T_mlp, T_xgb on internal validation) or fixed float 0.0 to 1.0")
     parser.add_argument('--s1_raster', default=None, help="Override path to Sentinel-1 Sigma0 VH/VV GeoTIFF raster")
     parser.add_argument('--s2_raster', default=None, help="Override path to Sentinel-2 Multi-temporal GeoTIFF raster")
+    parser.add_argument('--nisar_raster', default=None, help="Optional override path to NISAR L2 GCOV GeoTIFF stack or folder")
     parser.add_argument('--lpis_vector', default=None, help="Path to official LPIS cadastral parcel vector file (.shp, .gpkg) for --seg_mode lpis")
-    parser.add_argument('--slic_segment_ha', type=float, default=None, help="Target superpixel parcel area in hectares for SLIC (default: adaptive, 2.5 ha for PT/ES/PL, 3.5 ha for NL/FR/DE)")
-    parser.add_argument('--slic_compactness', type=float, default=3.0, help="SLIC superpixel boundary compactness (default: 3.0)")
-    parser.add_argument('--slic_rag_thresh', type=float, default=0.10, help="Region Adjacency Graph (RAG) spectral fusion distance threshold for SLIC (default: 0.10)")
-    parser.add_argument('--no_slic_rag', action='store_true', help="Disable Region Adjacency Graph (RAG) spectral fusion pass for SLIC")
+    parser.add_argument('--slic_segment_ha', type=float, default=None, help="Target superpixel parcel area in hectares for SLIC (default: adaptive, 1.8 ha for PT/ES/PL, 3.0 ha for NL/FR/DE)")
+    parser.add_argument('--slic_compactness', type=float, default=0.05, help="SLIC superpixel boundary compactness (default: 0.05)")
+    parser.add_argument('--slic_rag_thresh', type=float, default=0.02, help="Region Adjacency Graph (RAG) spectral fusion distance threshold for SLIC (default: 0.02)")
+    parser.add_argument('--enable_slic_rag', action='store_true', default=False, help="Enable experimental Region Adjacency Graph (RAG) spectral fusion pass for SLIC (default: False)")
+    parser.add_argument('--no_slic_rag', action='store_true', help="Explicitly disable Region Adjacency Graph (RAG) spectral fusion pass for SLIC")
+    parser.add_argument('--spatial_block_km', type=float, default=0.0, help="Optional spatial block size in km for leak-free train/val split (default: 0.0 = segment-grouped)")
+    parser.add_argument('--overwrite', action='store_true', help="Force recomputation of cached outputs")
 
     args = parser.parse_args()
+    slic_rag_enabled = args.enable_slic_rag and not args.no_slic_rag
 
     def _exec_pipeline(tr):
         pipeline = ProcessingPipelineS1S2(
             track=tr,
             seg_mode=args.seg_mode,
+            classifier_model=args.classifier,
             mlp_weight=args.mlp_weight,
             s1_override=args.s1_raster,
             s2_override=args.s2_raster,
+            nisar_override=args.nisar_raster,
             lpis_vector=args.lpis_vector,
             slic_segment_ha=args.slic_segment_ha,
             slic_compactness=args.slic_compactness,
             slic_rag_thresh=args.slic_rag_thresh,
-            enable_slic_rag=not args.no_slic_rag
+            enable_slic_rag=slic_rag_enabled,
+            spatial_block_km=args.spatial_block_km,
+            overwrite=args.overwrite,
         )
 
         if args.stage is None:

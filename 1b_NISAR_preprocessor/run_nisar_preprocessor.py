@@ -148,12 +148,13 @@ class NISARPreprocessorPipeline:
         if threads:
             self.config["threads"] = int(threads)
 
-        self.start_date = datetime.datetime.strptime(start_date, "%Y-%m-%d").date() if start_date else datetime.date(2025, 2, 1)
-        self.end_date = datetime.datetime.strptime(end_date, "%Y-%m-%d").date() if end_date else datetime.date(2025, 10, 15)
+        self.start_date = datetime.datetime.strptime(start_date, "%Y-%m-%d").date() if start_date else None
+        self.end_date = datetime.datetime.strptime(end_date, "%Y-%m-%d").date() if end_date else None
 
     def _ensure_netrc(self, username: Optional[str] = None, password: Optional[str] = None) -> Path:
         """
         Ensures ~/.netrc contains machine urs.earthdata.nasa.gov credentials with mode 0600.
+        Uses atomic O_CREAT/0o600 open to prevent TOCTOU world-readable exposure.
         """
         netrc_path = Path.home() / ".netrc"
         has_urs = False
@@ -168,17 +169,42 @@ class NISARPreprocessorPipeline:
         p = password or os.environ.get("EARTHDATA_PASSWORD") or self.config.get("earthdata_password")
         if not has_urs and u and p and "YOUR_" not in u:
             try:
-                with open(netrc_path, "a", encoding="utf-8") as f:
+                fd = os.open(str(netrc_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as f:
                     f.write(f"\nmachine urs.earthdata.nasa.gov login {u} password {p}\n")
-                netrc_path.chmod(0o600)
+                os.chmod(str(netrc_path), 0o600)
             except Exception as e:
                 logging.debug(f"Could not update ~/.netrc: {e}")
         return netrc_path
 
+    @staticmethod
+    def _is_cookie_jar_valid(cookie_jar: Path, min_ttl_seconds: int = 3600) -> bool:
+        """Check whether Netscape cookie jar contains an unexpired asf-urs cookie."""
+        if not cookie_jar.exists() or cookie_jar.stat().st_size <= 50:
+            return False
+        try:
+            now_ts = datetime.datetime.now().timestamp()
+            with open(cookie_jar, "r", encoding="utf-8") as f:
+                for line in f:
+                    if not line.strip() or (line.startswith("#") and not line.startswith("#HttpOnly_")):
+                        continue
+                    parts = line.rstrip("\n").split("\t")
+                    if len(parts) >= 7 and parts[5] == "asf-urs":
+                        try:
+                            exp_ts = int(parts[4])
+                        except ValueError:
+                            exp_ts = 0
+                        if exp_ts == 0 or exp_ts > (now_ts + min_ttl_seconds):
+                            return True
+                        return False
+        except Exception:
+            pass
+        return False
+
     def _prime_tea_cookie_jar(self, netrc_path: Path) -> Optional[Path]:
         """
         Primes NASA Earthdata Cloud Thin Egress App (TEA) session cookie jar via OAuth authorize,
-        storing the 7-day `asf-urs` cookie in auxiliary_files or temp_dir.
+        storing the 7-day `asf-urs` cookie in auxiliary_files with mode 0600.
         """
         import shutil
         import subprocess
@@ -188,13 +214,12 @@ class NISARPreprocessorPipeline:
 
         cookie_jar = AUX_DIR / "urs_cookies.txt"
         cookie_jar.parent.mkdir(parents=True, exist_ok=True)
-        if cookie_jar.exists() and cookie_jar.stat().st_size > 50:
+        if self._is_cookie_jar_valid(cookie_jar):
             try:
-                with open(cookie_jar, "r", encoding="utf-8") as f:
-                    if "asf-urs" in f.read():
-                        return cookie_jar
+                os.chmod(str(cookie_jar), 0o600)
             except Exception:
                 pass
+            return cookie_jar
 
         oauth_url = (
             "https://urs.earthdata.nasa.gov/oauth/authorize?"
@@ -207,11 +232,15 @@ class NISARPreprocessorPipeline:
             "--netrc-file", str(netrc_path),
             "-c", str(cookie_jar),
             oauth_url,
-            "-o", "/dev/null"
+            "-o", os.devnull
         ]
         try:
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
             if res.returncode == 0 and cookie_jar.exists():
+                try:
+                    os.chmod(str(cookie_jar), 0o600)
+                except Exception:
+                    pass
                 with open(cookie_jar, "r", encoding="utf-8") as f:
                     if "asf-urs" in f.read():
                         logging.info("Successfully primed NASA Earthdata Cloud TEA session (asf-urs cookie active).")
@@ -316,6 +345,12 @@ class NISARPreprocessorPipeline:
 
         target_grid, cutline_shp = self._resolve_target_grid_and_cutline()
         stage_u = stage.strip().upper()
+        if stage_u in ("A", "1", "2") and (self.start_date is None or self.end_date is None):
+            curr_y = datetime.date.today().year
+            if self.start_date is None:
+                self.start_date = datetime.date(curr_y, 2, 1)
+            if self.end_date is None:
+                self.end_date = datetime.date(curr_y, 10, 15)
 
         if stage_u in ("A", "1", "2"):
             session = self._authenticate_earthdata() if self.source in ("asf", "auto") else None
