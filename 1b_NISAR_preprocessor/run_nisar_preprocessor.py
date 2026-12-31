@@ -112,7 +112,7 @@ def load_nisar_config(config_path: Optional[Path] = None) -> dict:
         "cycle_days": 12,
         "border_trim_pixels": 8,
         "blend_width_pixels": 350,
-        "min_aoi_coverage_pct": 95.0,
+        "min_aoi_coverage_pct": 98.5,
         "min_track_coverage_pct": 35.0
     }
 
@@ -360,10 +360,23 @@ class NISARPreprocessorPipeline:
             session = self._authenticate_earthdata() if self.source in ("asf", "auto") else None
             finder = FindNisarASF()
             local_repo = Path(self.config.get("local_nisar_repository", "/eodata/NISAR"))
+            grouping_mode = str(self.config.get("grouping_mode", "cycle")).lower()
+            cycle_days = int(self.config.get("cycle_days", 12))
+            query_start = self.start_date
+            query_end = self.end_date
+            if grouping_mode == "cycle" and self.start_date is not None and self.end_date is not None and cycle_days > 1:
+                pad_days = cycle_days - 1
+                query_start = self.start_date - datetime.timedelta(days=pad_days)
+                query_end = self.end_date + datetime.timedelta(days=pad_days)
+                logging.info(
+                    f"Cycle mode boundary padding: querying {query_start} -> {query_end} (+/-{pad_days}d) "
+                    f"so boundary {cycle_days}-day cycles are complete, keeping cycles overlapping "
+                    f"{self.start_date} -> {self.end_date}."
+                )
             products = finder.search_products(
                 geometry_wkt=target_grid["wkt_4326"],
-                start_date=self.start_date,
-                end_date=self.end_date,
+                start_date=query_start,
+                end_date=query_end,
                 product_type=self.config.get("product_type", "GCOV"),
                 flight_direction=self.config.get("flight_direction", "DESCENDING"),
                 session=session,
@@ -385,7 +398,9 @@ class NISARPreprocessorPipeline:
                 country_code=self.country,
                 configuration=self.config,
                 session=session,
-                cutline_shp=cutline_shp
+                cutline_shp=cutline_shp,
+                requested_start_date=self.start_date,
+                requested_end_date=self.end_date
             )
             processor.stage_1_and_2_extract_and_mosaic(stage=stage_u)
             if stage_u == "A":

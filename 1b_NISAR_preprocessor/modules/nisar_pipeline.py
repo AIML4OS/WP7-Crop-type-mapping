@@ -60,7 +60,9 @@ class CalculateTrackNISAR:
         country_code: str,
         configuration: dict,
         session=None,
-        cutline_shp: Optional[Path] = None
+        cutline_shp: Optional[Path] = None,
+        requested_start_date: Optional[datetime.date] = None,
+        requested_end_date: Optional[datetime.date] = None
     ):
         self.configuration = configuration
         self.target_grid = target_grid
@@ -68,6 +70,8 @@ class CalculateTrackNISAR:
         self.country_code = country_code.upper()
         self.session = session
         self.cutline_shp = cutline_shp
+        self.requested_start_date = requested_start_date
+        self.requested_end_date = requested_end_date
 
         self.dirs = {
             "temp": self.track_dir / "temp_nisar_extracted",
@@ -87,7 +91,7 @@ class CalculateTrackNISAR:
             return ogr.CreateGeometryFromWkt(wkt)
         return None
 
-    def _filter_cycle_tracks(self, items: List, min_aoi_cov: float = 95.0) -> List[Dict]:
+    def _filter_cycle_tracks(self, items: List, min_aoi_cov: float = 98.5) -> List[Dict]:
         """
         Selects the minimal, optimal set of tracks that covers the target AOI polygon.
         Strictly enforces topological contiguity (overlapping swaths within or immediately
@@ -301,7 +305,7 @@ class CalculateTrackNISAR:
         min_aoi_cov = float(
             self.configuration.get(
                 "min_aoi_coverage_pct",
-                self.configuration.get("min_belt_coverage_pct", 95.0)
+                self.configuration.get("min_belt_coverage_pct", 98.5)
             )
         )
 
@@ -381,6 +385,20 @@ class CalculateTrackNISAR:
 
                 folder_key = filtered_dates[0].strftime("%Y%m%d")
                 dates_str = ", ".join(d.strftime("%Y-%m-%d") for d in filtered_dates)
+
+                req_start = getattr(self, "requested_start_date", None)
+                req_end = getattr(self, "requested_end_date", None)
+                if filtered_dates:
+                    if req_start is not None and max(filtered_dates) < req_start:
+                        logging.info(
+                            f"Skipping Cycle {c_idx} [Folder {folder_key}]: strictly before requested start date {req_start}."
+                        )
+                        continue
+                    if req_end is not None and min(filtered_dates) > req_end:
+                        logging.info(
+                            f"Skipping Cycle {c_idx} [Folder {folder_key}]: strictly after requested end date {req_end}."
+                        )
+                        continue
 
                 if cov < min_aoi_cov:
                     logging.warning(

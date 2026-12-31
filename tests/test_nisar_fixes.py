@@ -525,6 +525,85 @@ class TestNisarFixes(unittest.TestCase):
             self.assertEqual(ds_all.RasterCount, 20)
             ds_all = None
 
+    def test_nisar_cycle_threshold_rejects_partial_wedge_and_keeps_complete(self):
+        pipe = nisar_pipeline.CalculateTrackNISAR.__new__(nisar_pipeline.CalculateTrackNISAR)
+        pipe.track_dir = Path("PL/orbit_29")
+        pipe.configuration = {"grouping_mode": "cycle", "cycle_days": 12}
+        pipe.requested_start_date = None
+        pipe.requested_end_date = None
+
+        ring = ogr.Geometry(ogr.wkbLinearRing)
+        for lon, lat in [(18.0, 51.0), (20.0, 51.0), (20.0, 53.0), (18.0, 53.0), (18.0, 51.0)]:
+            ring.AddPoint(lon, lat)
+        aoi_poly = ogr.Geometry(ogr.wkbPolygon)
+        aoi_poly.AddGeometry(ring)
+        pipe.target_grid = {"geom_4326": aoi_poly, "wkt_4326": aoi_poly.ExportToWkt()}
+
+        def _make_granule(cyc, track, date_str, x0, x1):
+            ds = date_str.replace("-", "")
+            return {
+                "title": f"NISAR_L2_PR_GCOV_{cyc:03d}_{track:03d}_D_062_2005_DHDH_A_{ds}T180000_{ds}T180030_P05036_N_F_J_001",
+                "start_time": f"{date_str}T18:00:00Z",
+                "path_number": track,
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[x0, 50.8], [x1, 50.8], [x1, 53.2], [x0, 53.2], [x0, 50.8]]],
+                },
+            }
+
+        # 4 tracks cover 100.0% of [18.0, 20.0]; dropping narrow interior track 51 leaves ~95.5% (~4.5% wedge)
+        t_left = _make_granule(24, 152, "2026-07-06", 17.90, 19.01)
+        t_mid = _make_granule(24, 51, "2026-06-29", 18.90, 19.12)
+        t_right = _make_granule(24, 123, "2026-07-04", 19.02, 20.10)
+        t_extra = _make_granule(24, 80, "2026-07-01", 17.90, 18.50)
+
+        grouped_partial = pipe._group_images([t_left, t_right, t_extra])
+        self.assertEqual(grouped_partial, {})
+
+        grouped_full = pipe._group_images([t_left, t_mid, t_right, t_extra])
+        self.assertEqual(list(grouped_full.keys()), ["20260629"])
+        self.assertGreaterEqual(grouped_full["20260629"]["coverage_pct"], 99.9)
+
+    def test_nisar_cycle_boundary_padding_keeps_overlapping_and_drops_outside(self):
+        pipe = nisar_pipeline.CalculateTrackNISAR.__new__(nisar_pipeline.CalculateTrackNISAR)
+        pipe.track_dir = Path("PL/orbit_29")
+        pipe.configuration = {"grouping_mode": "cycle", "cycle_days": 12, "min_aoi_coverage_pct": 98.5}
+        pipe.requested_start_date = datetime.date(2026, 7, 1)
+        pipe.requested_end_date = datetime.date(2026, 10, 31)
+
+        ring = ogr.Geometry(ogr.wkbLinearRing)
+        for lon, lat in [(18.0, 51.0), (20.0, 51.0), (20.0, 53.0), (18.0, 53.0), (18.0, 51.0)]:
+            ring.AddPoint(lon, lat)
+        aoi_poly = ogr.Geometry(ogr.wkbPolygon)
+        aoi_poly.AddGeometry(ring)
+        pipe.target_grid = {"geom_4326": aoi_poly, "wkt_4326": aoi_poly.ExportToWkt()}
+
+        def _half_or_full(cyc, track, date_str, x0, x1):
+            ds = date_str.replace("-", "")
+            return {
+                "title": f"NISAR_L2_PR_GCOV_{cyc:03d}_{track:03d}_D_062_2005_DHDH_A_{ds}T180000_{ds}T180030_P05036_N_F_J_001",
+                "start_time": f"{date_str}T18:00:00Z",
+                "path_number": track,
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[x0, 50.8], [x1, 50.8], [x1, 53.2], [x0, 53.2], [x0, 50.8]]],
+                },
+            }
+
+        # Each cycle splits the AOI across 2 tracks so both dates are required for 100.0% coverage
+        items = [
+            _half_or_full(23, 51, "2026-06-22", 17.8, 19.1),
+            _half_or_full(23, 123, "2026-06-24", 18.9, 20.2),
+            _half_or_full(24, 51, "2026-06-29", 17.8, 19.1),
+            _half_or_full(24, 152, "2026-07-06", 18.9, 20.2),
+            _half_or_full(25, 51, "2026-07-11", 17.8, 19.1),
+            _half_or_full(25, 152, "2026-07-18", 18.9, 20.2),
+            _half_or_full(35, 51, "2026-11-08", 17.8, 19.1),
+            _half_or_full(35, 152, "2026-11-14", 18.9, 20.2),
+        ]
+        grouped = pipe._group_images(items)
+        self.assertEqual(set(grouped.keys()), {"20260629", "20260711"})
+
 
 if __name__ == "__main__":
     unittest.main()
