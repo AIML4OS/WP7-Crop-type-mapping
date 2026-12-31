@@ -484,7 +484,10 @@ class CalculateTrackNISAR:
                     def _extract_single(item):
                         idx, img = item
                         if idx > 0:
-                            time.sleep(min(idx * 3.5, 12.0))
+                            if img.get("local_h5"):
+                                time.sleep(min(idx * 0.5, 3.0))
+                            else:
+                                time.sleep(min(idx * 3.5, 12.0))
                         try:
                             extractor = DownloadAndExtractGCOV(
                                 product=img,

@@ -16,6 +16,7 @@ import os
 import re
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -810,6 +811,316 @@ def load_country_or_belt_geometry(
     }
 
 
+_EXCLUDED_SINGLE_POL_TOKENS = ("_SHSH_", "_SVSV_", "_SHNA_", "_SVNA_", "_NASH_", "_NASV_")
+
+
+def _is_excluded_single_pol(title: str) -> bool:
+    """Returns True for single-pol NISAR products that lack dual-pol HHHH/HVHV covariance."""
+    up = (title or "").upper()
+    return any(tok in up for tok in _EXCLUDED_SINGLE_POL_TOKENS)
+
+
+def _is_valid_gcov_h5_name(name: str, product_type: str = "GCOV") -> bool:
+    """Validates a NISAR HDF5 product filename while excluding QA sidecars and single-pol data."""
+    up = (name or "").upper()
+    if not up.endswith(".H5"):
+        return False
+    if product_type and product_type.upper() not in up:
+        return False
+    if "_QA_STATS" in up:
+        return False
+    return not _is_excluded_single_pol(up)
+
+
+def _parse_nisar_pass_direction(title: str) -> str:
+    """
+    Parses true orbital pass direction from NISAR granule names.
+    Standard layout: NISAR_L2_PR_GCOV_<cycle>_<track>_<A|D>_<frame>_..._<pol>_<freq>_...
+    Token 6 is A/D pass direction; token 10 is frequency band (often 'A' even on descending passes).
+    """
+    parts = (title or "").split("_")
+    if len(parts) >= 7 and parts[6].upper() in ("A", "D") and (
+        parts[0].upper() == "NISAR" or (parts[4].isdigit() and parts[5].isdigit())
+    ):
+        return "ASCENDING" if parts[6].upper() == "A" else "DESCENDING"
+    return "ASCENDING" if "ASCENDING" in (title or "").upper() else "DESCENDING"
+
+
+def _extract_nisar_date_and_start(
+    title: str, start_time: Optional[str] = None
+) -> Tuple[Optional[datetime.date], Optional[str]]:
+    """Extracts acquisition date and ISO start string from ASF metadata or granule filename."""
+    if start_time and isinstance(start_time, str) and len(start_time) >= 10:
+        try:
+            d_val = datetime.datetime.strptime(start_time[:10], "%Y-%m-%d").date()
+            return d_val, start_time
+        except Exception:
+            pass
+    for p in (title or "").split("_"):
+        if len(p) == 15 and p[8] == "T" and p[:8].isdigit() and p[9:].isdigit():
+            s_iso = f"{p[:4]}-{p[4:6]}-{p[6:8]}T{p[9:11]}:{p[11:13]}:{p[13:15]}Z"
+            try:
+                return datetime.datetime.strptime(s_iso[:10], "%Y-%m-%d").date(), s_iso
+            except Exception:
+                continue
+        elif len(p) == 8 and p.isdigit() and 2020 <= int(p[:4]) <= 2035:
+            s_iso = f"{p[:4]}-{p[4:6]}-{p[6:8]}T00:00:00Z"
+            try:
+                return datetime.datetime.strptime(s_iso[:10], "%Y-%m-%d").date(), s_iso
+            except Exception:
+                continue
+    return None, None
+
+
+def _extract_nisar_path_number(title: str) -> Optional[int]:
+    """Extracts relative track/path number from a NISAR granule name."""
+    parts = (title or "").split("_")
+    if len(parts) >= 6 and parts[5].isdigit():
+        return int(parts[5])
+    m_path = re.search(r"(?:track|path|orbit)_?(\d+)", title or "", re.IGNORECASE)
+    return int(m_path.group(1)) if m_path else None
+
+
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _safe_file_size(path: Path) -> Optional[int]:
+    try:
+        st = path.stat()
+        return int(st.st_size)
+    except OSError:
+        return None
+
+
+def _safe_listdir(path: Path) -> List[str]:
+    try:
+        return sorted(os.listdir(str(path)))
+    except OSError:
+        return []
+
+
+def _is_provisional_collection(coll_path: Path) -> bool:
+    return "PROVISIONAL" in coll_path.name.upper()
+
+
+def _extract_version_num(name: str) -> int:
+    m = re.search(r"_V(\d+)$", name.upper())
+    return int(m.group(1)) if m else 0
+
+
+def _find_local_gcov_collections(local_dir: Path, product_type: str = "GCOV") -> List[Path]:
+    """
+    Discovers structured NISAR product collections under `/eodata/NISAR` (e.g. `L-SAR/NISAR_L2_GCOV_V1`).
+    Returns operational collections before PROVISIONAL collections, highest version first.
+    """
+    pt_tok = f"_{product_type.upper()}" if product_type else ""
+    found: List[Path] = []
+    seen = set()
+    for base in (local_dir / "L-SAR", local_dir):
+        if not _safe_is_dir(base):
+            continue
+        for name in _safe_listdir(base):
+            up = name.upper()
+            if not up.startswith("NISAR_L"):
+                continue
+            if pt_tok and pt_tok not in up:
+                continue
+            cand = base / name
+            if not _safe_is_dir(cand):
+                continue
+            key = str(cand)
+            if key not in seen:
+                seen.add(key)
+                found.append(cand)
+    found.sort(key=lambda p: (1 if _is_provisional_collection(p) else 0, -_extract_version_num(p.name), p.name))
+    return found
+
+
+def _parse_nisar_kml_footprint(kml_path: Path) -> Optional[Dict]:
+    """Parses sidecar `*_LATLON.kml` footprint into a closed GeoJSON Polygon dict."""
+    if not _safe_is_file(kml_path):
+        return None
+    try:
+        root = ET.fromstring(kml_path.read_text(encoding="utf-8", errors="ignore"))
+        coords_text = None
+        for elem in root.iter():
+            tag = elem.tag
+            if tag == "coordinates" or tag.endswith("}coordinates"):
+                if elem.text and elem.text.strip():
+                    coords_text = elem.text.strip()
+                    break
+        if not coords_text:
+            return None
+        ring = []
+        for token in coords_text.split():
+            nums = token.split(",")
+            if len(nums) >= 2:
+                ring.append([float(nums[0]), float(nums[1])])
+        if len(ring) < 3:
+            return None
+        if ring[0] != ring[-1]:
+            ring.append(list(ring[0]))
+        return {"type": "Polygon", "coordinates": [ring]}
+    except Exception:
+        return None
+
+
+def _read_h5_footprint(h5_file: Path) -> Optional[Dict]:
+    """Fallback footprint extraction directly from HDF5 coordinates when no KML sidecar exists."""
+    if not HAS_H5PY:
+        return None
+    try:
+        try:
+            h5_ctx = h5py.File(h5_file, "r", locking=False)
+        except TypeError:
+            h5_ctx = h5py.File(h5_file, "r")
+        with h5_ctx as h5_f:
+            g_cand = None
+            for cp in (
+                "science/LSAR/GCOV/grids/frequencyA",
+                "science/LSAR/GCOV/grids/frequencyB",
+                "GCOV/grids/frequencyA",
+                "grids/frequencyA",
+            ):
+                if cp in h5_f:
+                    g_cand = h5_f[cp]
+                    break
+            if g_cand is None:
+                return None
+            xs = g_cand.get("xCoordinates") or g_cand.get("xCoordinate") or g_cand.get("x")
+            ys = g_cand.get("yCoordinates") or g_cand.get("yCoordinate") or g_cand.get("y")
+            if xs is None or ys is None:
+                return None
+            min_x, max_x = float(min(xs[0], xs[-1])), float(max(xs[0], xs[-1]))
+            min_y, max_y = float(min(ys[0], ys[-1])), float(max(ys[0], ys[-1]))
+            epsg = 4326
+            proj_ds = g_cand.get("projection")
+            if proj_ds is not None and hasattr(proj_ds, "attrs") and "epsg_code" in proj_ds.attrs:
+                try:
+                    epsg = int(proj_ds.attrs["epsg_code"])
+                except Exception:
+                    pass
+            srs_s = osr.SpatialReference()
+            srs_s.ImportFromEPSG(epsg)
+            srs_s.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+            srs_w = osr.SpatialReference()
+            srs_w.ImportFromEPSG(4326)
+            srs_w.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+            tx = osr.CoordinateTransformation(srs_s, srs_w)
+            ring = ogr.Geometry(ogr.wkbLinearRing)
+            for x, y in ((min_x, min_y), (max_x, min_y), (max_x, max_y), (min_x, max_y), (min_x, min_y)):
+                lon, lat, _ = tx.TransformPoint(x, y)
+                ring.AddPoint_2D(lon, lat)
+            poly = ogr.Geometry(ogr.wkbPolygon)
+            poly.AddGeometry(ring)
+            return json.loads(poly.ExportToJson())
+    except Exception:
+        return None
+
+
+def resolve_local_h5_for_granule(
+    local_dir: Path,
+    title: str,
+    start_time: Optional[str] = None,
+    product_type: str = "GCOV",
+    _cache: Optional[Dict] = None,
+) -> Optional[Path]:
+    """
+    O(1) date-indexed resolver for a single NISAR granule under `/eodata/NISAR` (or flat local folder).
+    Checks operational collections before PROVISIONAL collections and never downgrades an
+    operational granule to an older CRID or provisional product.
+    All filesystem errors (e.g. transient s3fs Errno 5) cleanly return None so callers fall back to ASF.
+    """
+    if not local_dir or not title or not _is_valid_gcov_h5_name(f"{title}.h5", product_type):
+        return None
+    base_dir = Path(local_dir)
+    cache = _cache if _cache is not None else {}
+
+    coll_key = f"collections::{base_dir}::{product_type.upper()}"
+    if coll_key not in cache:
+        cache[coll_key] = _find_local_gcov_collections(base_dir, product_type)
+    collections: List[Path] = cache[coll_key]
+
+    month_cache = cache.setdefault("months", {})
+    day_entries_cache = cache.setdefault("day_entries", {})
+
+    if collections:
+        d_val, _ = _extract_nisar_date_and_start(title, start_time)
+        if d_val is None:
+            return None
+        yyyy = f"{d_val.year:04d}"
+        mm = f"{d_val.month:02d}"
+        dd = f"{d_val.day:02d}"
+        parts = title.split("_")
+        acq_prefix = "_".join(parts[:13]) + "_" if len(parts) >= 13 else None
+
+        for coll in collections:
+            m_key = (str(coll), yyyy, mm)
+            if m_key not in month_cache:
+                month_cache[m_key] = set(_safe_listdir(coll / yyyy / mm))
+            if dd not in month_cache[m_key]:
+                continue
+            day_dir = coll / yyyy / mm / dd
+
+            # 1. Exact standard CREODIAS layout: <day_dir>/<title>/<title>.h5
+            cand_nested = day_dir / title / f"{title}.h5"
+            sz = _safe_file_size(cand_nested)
+            if sz is not None and sz > 0:
+                return cand_nested
+
+            # 2. Direct file inside day folder: <day_dir>/<title>.h5
+            cand_flat = day_dir / f"{title}.h5"
+            sz = _safe_file_size(cand_flat)
+            if sz is not None and sz > 0:
+                return cand_flat
+
+            # 3. Non-downgrading CRID/counter upgrade match (operational collections only)
+            if acq_prefix and not _is_provisional_collection(coll):
+                d_key = str(day_dir)
+                if d_key not in day_entries_cache:
+                    day_entries_cache[d_key] = _safe_listdir(day_dir)
+                best: Optional[Tuple[str, Path]] = None
+                for entry in day_entries_cache[d_key]:
+                    if not entry.startswith(acq_prefix):
+                        continue
+                    if entry.upper().endswith(".H5"):
+                        stem = entry[:-3]
+                        if stem < title or not _is_valid_gcov_h5_name(entry, product_type):
+                            continue
+                        cand = day_dir / entry
+                        c_sz = _safe_file_size(cand)
+                        if c_sz is not None and c_sz > 0 and (best is None or stem > best[0]):
+                            best = (stem, cand)
+                    else:
+                        if entry < title or not _is_valid_gcov_h5_name(f"{entry}.h5", product_type):
+                            continue
+                        cand = day_dir / entry / f"{entry}.h5"
+                        c_sz = _safe_file_size(cand)
+                        if c_sz is not None and c_sz > 0 and (best is None or entry > best[0]):
+                            best = (entry, cand)
+                if best is not None:
+                    return best[1]
+        return None
+
+    # Plain local folder fallback
+    for cand in (base_dir / f"{title}.h5", base_dir / title / f"{title}.h5"):
+        sz = _safe_file_size(cand)
+        if sz is not None and sz > 0:
+            return cand
+    return None
+
+
 class FindNisarASF:
     """
     Handles discovery and search of NISAR L2 GCOV products via:
@@ -869,9 +1180,17 @@ class FindNisarASF:
         aoi_wkt: Optional[str] = None,
         flight_direction: Optional[str] = None,
     ) -> List[Dict]:
-        """Scans local repository (e.g., `/eodata/NISAR`) for pre-staged NISAR `.h5` granules."""
-        if not local_dir or not local_dir.exists():
+        """
+        Scans local repository (e.g., `/eodata/NISAR`) for pre-staged NISAR `.h5` granules.
+        Uses date-scoped collection traversal and sidecar `*_LATLON.kml` footprints when
+        structured collections exist (never crawling `/eodata/NISAR` via `rglob`).
+        """
+        if not local_dir:
             return []
+        base_dir = Path(local_dir)
+        if not _safe_is_dir(base_dir) or end_date < start_date:
+            return []
+
         aoi_geom = None
         if aoi_wkt:
             try:
@@ -879,86 +1198,98 @@ class FindNisarASF:
             except Exception:
                 aoi_geom = None
         dir_filter = flight_direction.upper() if (flight_direction and flight_direction.upper() not in ("ALL", "AUTO")) else None
-        found = []
-        for h5_file in sorted(local_dir.rglob(f"*{product_type}*.h5")):
-            title = h5_file.stem
-            if "_SHSH_" in title or "_SVSV_" in title:
-                continue
-            parts = title.split("_")
-            start_str = None
-            path_num = None
-            for p in parts:
-                if len(p) == 15 and "T" in p and p[:8].isdigit():
-                    start_str = f"{p[:4]}-{p[4:6]}-{p[6:8]}T{p[9:11]}:{p[11:13]}:{p[13:15]}Z"
-                    break
-                elif len(p) == 8 and p.isdigit() and 2020 <= int(p[:4]) <= 2035:
-                    start_str = f"{p[:4]}-{p[4:6]}-{p[6:8]}T00:00:00Z"
-                    break
 
-            if len(parts) >= 6 and parts[5].isdigit():
-                path_num = int(parts[5])
-            else:
-                m_path = re.search(r"(?:track|path|orbit)_?(\d+)", title, re.IGNORECASE)
-                if m_path:
-                    path_num = int(m_path.group(1))
+        collections = _find_local_gcov_collections(base_dir, product_type)
+        # Map dedup_key -> (priority_tuple, record_dict)
+        deduped: Dict = {}
 
-            if start_str:
-                try:
-                    d_val = datetime.datetime.strptime(start_str[:10], "%Y-%m-%d").date()
-                    if not (start_date <= d_val <= end_date):
-                        continue
-                except Exception:
-                    pass
-            else:
-                start_str = datetime.datetime.fromtimestamp(h5_file.stat().st_mtime).strftime("%Y-%m-%dT00:00:00Z")
-
-            geom_dict = None
-            if HAS_H5PY:
-                try:
-                    with h5py.File(h5_file, "r") as h5_f:
-                        g_cand = None
-                        for cp in [
-                            "science/LSAR/GCOV/grids/frequencyA",
-                            "science/LSAR/GCOV/grids/frequencyB",
-                            "GCOV/grids/frequencyA",
-                            "grids/frequencyA"
-                        ]:
-                            if cp in h5_f:
-                                g_cand = h5_f[cp]
-                                break
-                        if g_cand is not None:
-                            xs = g_cand.get("xCoordinates") or g_cand.get("xCoordinate") or g_cand.get("x")
-                            ys = g_cand.get("yCoordinates") or g_cand.get("yCoordinate") or g_cand.get("y")
-                            if xs is not None and ys is not None:
-                                min_x, max_x = float(min(xs[0], xs[-1])), float(max(xs[0], xs[-1]))
-                                min_y, max_y = float(min(ys[0], ys[-1])), float(max(ys[0], ys[-1]))
-                                epsg = 4326
-                                proj_ds = g_cand.get("projection")
-                                if proj_ds is not None and hasattr(proj_ds, "attrs") and "epsg_code" in proj_ds.attrs:
-                                    try:
-                                        epsg = int(proj_ds.attrs["epsg_code"])
-                                    except Exception:
-                                        pass
-                                srs_s = osr.SpatialReference()
-                                srs_s.ImportFromEPSG(epsg)
-                                srs_s.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-                                srs_w = osr.SpatialReference()
-                                srs_w.ImportFromEPSG(4326)
-                                srs_w.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-                                tx = osr.CoordinateTransformation(srs_s, srs_w)
-                                ring = ogr.Geometry(ogr.wkbLinearRing)
-                                for x, y in [(min_x, min_y), (max_x, min_y), (max_x, max_y), (min_x, max_y), (min_x, min_y)]:
-                                    lon, lat, _ = tx.TransformPoint(x, y)
-                                    ring.AddPoint_2D(lon, lat)
-                                poly = ogr.Geometry(ogr.wkbPolygon)
-                                poly.AddGeometry(ring)
-                                geom_dict = json.loads(poly.ExportToJson())
-                except Exception:
-                    pass
-
-            f_dir = "ASCENDING" if ("_A_" in title or (len(parts) >= 7 and parts[6].upper() == "A")) else "DESCENDING"
+        def _consider_candidate(title: str, h5_file: Path, kml_path: Optional[Path], is_prov: bool):
+            if not _is_valid_gcov_h5_name(h5_file.name, product_type):
+                return
+            f_dir = _parse_nisar_pass_direction(title)
             if dir_filter and f_dir != dir_filter:
-                continue
+                return
+            d_val, start_str = _extract_nisar_date_and_start(title)
+            if d_val is not None:
+                if not (start_date <= d_val <= end_date):
+                    return
+            else:
+                if not _safe_is_file(h5_file):
+                    return
+                try:
+                    start_str = datetime.datetime.fromtimestamp(h5_file.stat().st_mtime).strftime("%Y-%m-%dT00:00:00Z")
+                except OSError:
+                    return
+
+            if not _safe_is_file(h5_file):
+                return
+
+            parts = title.split("_")
+            if len(parts) >= 8 and parts[4].isdigit() and parts[5].isdigit() and parts[7].isdigit():
+                dedup_key = (int(parts[4]), int(parts[5]), int(parts[7]))
+            else:
+                dedup_key = title
+
+            priority = (0 if is_prov else 1, title)
+            prev = deduped.get(dedup_key)
+            if prev is not None and priority <= prev[0]:
+                return
+            deduped[dedup_key] = (priority, {
+                "title": title,
+                "start_time": start_str,
+                "stop_time": start_str,
+                "h5_file": h5_file,
+                "kml_path": kml_path,
+                "flight_direction": f_dir,
+                "path_number": _extract_nisar_path_number(title),
+            })
+
+        if collections:
+            month_days_cache: Dict[Tuple[str, str, str], set] = {}
+            cur_date = start_date
+            while cur_date <= end_date:
+                yyyy = f"{cur_date.year:04d}"
+                mm = f"{cur_date.month:02d}"
+                dd = f"{cur_date.day:02d}"
+                for coll in collections:
+                    m_key = (str(coll), yyyy, mm)
+                    if m_key not in month_days_cache:
+                        month_days_cache[m_key] = set(_safe_listdir(coll / yyyy / mm))
+                    if dd not in month_days_cache[m_key]:
+                        continue
+                    day_dir = coll / yyyy / mm / dd
+                    is_prov = _is_provisional_collection(coll)
+                    for entry in _safe_listdir(day_dir):
+                        if entry.upper().endswith(".H5"):
+                            stem = entry[:-3]
+                            _consider_candidate(stem, day_dir / entry, day_dir / f"{stem}_LATLON.kml", is_prov)
+                        else:
+                            if not _is_valid_gcov_h5_name(f"{entry}.h5", product_type):
+                                continue
+                            g_dir = day_dir / entry
+                            _consider_candidate(entry, g_dir / f"{entry}.h5", g_dir / f"{entry}_LATLON.kml", is_prov)
+                cur_date += datetime.timedelta(days=1)
+        else:
+            # Flat user folder fallback (depth <= 2; never unbounded rglob)
+            for entry in _safe_listdir(base_dir):
+                p = base_dir / entry
+                if entry.upper().endswith(".H5"):
+                    stem = entry[:-3]
+                    _consider_candidate(stem, p, base_dir / f"{stem}_LATLON.kml", False)
+                elif _safe_is_dir(p):
+                    for sub in _safe_listdir(p):
+                        if sub.upper().endswith(".H5"):
+                            stem = sub[:-3]
+                            _consider_candidate(stem, p / sub, p / f"{stem}_LATLON.kml", False)
+
+        found: List[Dict] = []
+        for _, cand in sorted(deduped.values(), key=lambda x: (x[1]["start_time"] or "", x[1]["title"])):
+            h5_file = cand["h5_file"]
+            kml_path = cand["kml_path"]
+            geom_dict = _parse_nisar_kml_footprint(kml_path) if kml_path is not None else None
+            if geom_dict is None:
+                geom_dict = _read_h5_footprint(h5_file)
+
             if aoi_geom is not None and geom_dict is not None:
                 try:
                     g_h5 = ogr.CreateGeometryFromJson(json.dumps(geom_dict))
@@ -966,20 +1297,26 @@ class FindNisarASF:
                         continue
                 except Exception:
                     pass
+
+            size_bytes = _safe_file_size(h5_file)
+            if size_bytes is None:
+                continue
+
             found.append({
-                "title": title,
-                "start_time": start_str,
-                "stop_time": start_str,
+                "title": cand["title"],
+                "start_time": cand["start_time"],
+                "stop_time": cand["stop_time"],
                 "url": str(h5_file),
                 "local_h5": h5_file,
-                "bytes": h5_file.stat().st_size,
-                "flight_direction": f_dir,
-                "path_number": path_num,
+                "bytes": size_bytes,
+                "flight_direction": cand["flight_direction"],
+                "path_number": cand["path_number"],
                 "geometry": geom_dict,
-                "asf_product": None
+                "asf_product": None,
             })
+
         if found:
-            logging.info(f"Discovered {len(found)} local NISAR {product_type} HDF5 granules in {local_dir}")
+            logging.info(f"Discovered {len(found)} local NISAR {product_type} HDF5 granules in {base_dir}")
         return found
 
     def search_products(
@@ -994,20 +1331,26 @@ class FindNisarASF:
         source: str = "auto"
     ) -> List[Dict]:
         """
-        Queries local `/eodata/NISAR` repository first (when `source` is `local` or `auto`),
-        then queries NASA ASF DAAC (`source` in `asf` or `auto`) via `asf_search` or direct ASF REST GeoJSON endpoint fallback.
+        Discovers NISAR products according to `source`:
+          - `local`: date-scoped scan of local `/eodata/NISAR` repository only.
+          - `asf`: queries NASA ASF DAAC catalog only.
+          - `auto` (hybrid): queries NASA ASF DAAC for full temporal coverage and exact
+            footprints, enriches every granule found locally in `/eodata/NISAR` with
+            `local_h5` while keeping `url`/`asf_product` for runtime fallback, and falls
+            back to date-scoped local discovery if ASF returns no results.
         """
         src_mode = (source or "auto").lower()
-        if src_mode in ("local", "auto") and local_dir and Path(local_dir).exists():
-            local_hits = self.search_local_h5(
-                Path(local_dir), start_date, end_date, product_type,
+        local_path = Path(local_dir) if local_dir else None
+        local_available = bool(local_path) and _safe_is_dir(local_path)
+
+        if src_mode == "local":
+            if not local_available:
+                logging.warning(f"Local NISAR repository not found at {local_dir}")
+                return []
+            return self.search_local_h5(
+                local_path, start_date, end_date, product_type,
                 aoi_wkt=geometry_wkt, flight_direction=flight_direction
             )
-            if local_hits or src_mode == "local":
-                return local_hits
-        elif src_mode == "local":
-            logging.warning(f"Local NISAR repository not found at {local_dir}")
-            return []
 
         start_str = start_date.strftime("%Y-%m-%dT00:00:00Z")
         end_str = end_date.strftime("%Y-%m-%dT23:59:59Z")
@@ -1038,7 +1381,7 @@ class FindNisarASF:
                     for res in results:
                         props = res.properties
                         title = props.get("sceneName") or props.get("fileID") or props.get("fileName") or ""
-                        if "_SHSH_" in title or "_SVSV_" in title:
+                        if _is_excluded_single_pol(title):
                             continue
                         if session:
                             res.session = session
@@ -1083,7 +1426,7 @@ class FindNisarASF:
                 for feat in features:
                     props = feat.get("properties", {})
                     title = props.get("sceneName") or props.get("fileID") or props.get("fileName") or ""
-                    if "_SHSH_" in title or "_SVSV_" in title:
+                    if _is_excluded_single_pol(title):
                         continue
                     products.append({
                         "title": title,
@@ -1105,18 +1448,52 @@ class FindNisarASF:
         if f_dir_norm in ("AUTO", "ALL"):
             all_prods = _query_asf_direction("ALL")
             if not all_prods or f_dir_norm == "ALL":
-                return all_prods
-            asc_prods = [p for p in all_prods if str(p.get("flight_direction", "")).upper().startswith("A")]
-            desc_prods = [p for p in all_prods if str(p.get("flight_direction", "")).upper().startswith("D")]
-            if len(asc_prods) > len(desc_prods):
-                logging.info(f"Auto-selected ASCENDING pass direction ({len(asc_prods)} granules vs {len(desc_prods)} DESCENDING).")
-                return asc_prods
-            logging.info(f"Auto-selected DESCENDING pass direction ({len(desc_prods)} granules vs {len(asc_prods)} ASCENDING).")
-            return desc_prods if desc_prods else all_prods
+                products = all_prods
+            else:
+                asc_prods = [p for p in all_prods if str(p.get("flight_direction", "")).upper().startswith("A")]
+                desc_prods = [p for p in all_prods if str(p.get("flight_direction", "")).upper().startswith("D")]
+                if len(asc_prods) > len(desc_prods):
+                    logging.info(f"Auto-selected ASCENDING pass direction ({len(asc_prods)} granules vs {len(desc_prods)} DESCENDING).")
+                    products = asc_prods
+                else:
+                    logging.info(f"Auto-selected DESCENDING pass direction ({len(desc_prods)} granules vs {len(asc_prods)} ASCENDING).")
+                    products = desc_prods if desc_prods else all_prods
+        else:
+            products = _query_asf_direction(f_dir_norm)
+            if not products and f_dir_norm in ("DESCENDING", "ASCENDING"):
+                fallback_dir = "ASCENDING" if f_dir_norm == "DESCENDING" else "DESCENDING"
+                logging.info(f"No NISAR granules found for {f_dir_norm}; automatically checking {fallback_dir} pass...")
+                products = _query_asf_direction(fallback_dir)
 
-        products = _query_asf_direction(f_dir_norm)
-        if not products and f_dir_norm in ("DESCENDING", "ASCENDING"):
-            fallback_dir = "ASCENDING" if f_dir_norm == "DESCENDING" else "DESCENDING"
-            logging.info(f"No NISAR granules found for {f_dir_norm}; automatically checking {fallback_dir} pass...")
-            products = _query_asf_direction(fallback_dir)
+        if src_mode == "auto" and local_available:
+            if products:
+                lookup_cache: Dict = {}
+                matched_local = 0
+                for prod in products:
+                    hit = resolve_local_h5_for_granule(
+                        local_path,
+                        prod.get("title", ""),
+                        prod.get("start_time"),
+                        product_type=product_type,
+                        _cache=lookup_cache,
+                    )
+                    if hit is not None:
+                        prod["local_h5"] = hit
+                        matched_local += 1
+                    else:
+                        prod.setdefault("local_h5", None)
+                logging.info(
+                    f"Hybrid NISAR catalog: {len(products)} total granules "
+                    f"({matched_local} matched locally in {local_path}, "
+                    f"{len(products) - matched_local} will download from NASA ASF DAAC)."
+                )
+            else:
+                logging.warning(
+                    f"NASA ASF DAAC returned no NISAR granules; falling back to local discovery in {local_path}."
+                )
+                return self.search_local_h5(
+                    local_path, start_date, end_date, product_type,
+                    aoi_wkt=geometry_wkt, flight_direction=flight_direction
+                )
+
         return products

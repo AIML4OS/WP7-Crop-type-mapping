@@ -363,7 +363,7 @@ class NISARPreprocessorPipeline:
                 product_type=self.config.get("product_type", "GCOV"),
                 flight_direction=self.config.get("flight_direction", "DESCENDING"),
                 session=session,
-                local_dir=local_repo if local_repo.exists() else None,
+                local_dir=local_repo,
                 source=self.source
             )
             if not products:
@@ -455,7 +455,7 @@ def main():
     parser.add_argument("-o", "--orbit", type=int, default=None, help="Relative S1 reference orbit number")
     parser.add_argument("-s", "--start_date", default=None, help="Start date (YYYY-MM-DD)")
     parser.add_argument("-e", "--end_date", default=None, help="End date (YYYY-MM-DD)")
-    parser.add_argument("--source", default="auto", choices=["asf", "local", "auto"], help="Data source: 'asf' (NASA ASF DAAC), 'local' (/eodata/NISAR), or 'auto' (default)")
+    parser.add_argument("--source", default="auto", choices=["asf", "local", "auto"], help="Data source: 'auto' (hybrid /eodata/NISAR direct read with per-granule NASA ASF DAAC fallback, default), 'asf' (NASA ASF DAAC only), or 'local' (/eodata/NISAR only)")
     parser.add_argument("--stage", default="A", choices=["A", "1", "2", "3", "a"], help="Stage to run: 'A' (all), '1' (extract), '2' (mosaic), '3' (stack)")
     parser.add_argument("--grouping_mode", default=None, choices=["cycle", "dekada", "date"], help="Temporal grouping mode (default: cycle [12-day NISAR orbital cycle])")
     parser.add_argument("--threads", type=int, default=4, help="Number of worker threads (default: 4)")

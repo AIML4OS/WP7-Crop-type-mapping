@@ -20,6 +20,7 @@ import http.cookiejar
 import logging
 import os
 import shutil
+import time
 import urllib.request
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -57,7 +58,9 @@ class DownloadAndExtractGCOV:
         username: Optional[str] = None,
         password: Optional[str] = None,
         keep_intermediate_h5: bool = False,
-        border_trim_pixels: int = 8
+        border_trim_pixels: int = 8,
+        local_read_retries: int = 2,
+        local_retry_delay: float = 3.0
     ):
         self.product = product
         self.temp_dir = Path(temp_dir)
@@ -69,6 +72,8 @@ class DownloadAndExtractGCOV:
         self.password = password
         self.keep_intermediate_h5 = keep_intermediate_h5
         self.border_trim_pixels = int(border_trim_pixels)
+        self.local_read_retries = max(1, int(local_read_retries))
+        self.local_retry_delay = max(0.0, float(local_retry_delay))
         self._last_pol_pair = "HHHH/HVHV"
         self._last_proj_wkt = None
 
@@ -413,7 +418,7 @@ class DownloadAndExtractGCOV:
         Uses `h5py` if installed, or falls back to GDAL's native HDF5 subdataset driver.
         """
         if HAS_H5PY:
-            with h5py.File(h5_path, "r") as h5_file:
+            with self._open_h5_readonly(h5_path) as h5_file:
                 grid_group = None
                 for candidate_path in [
                     "science/LSAR/GCOV/grids/frequencyA",
@@ -556,10 +561,57 @@ class DownloadAndExtractGCOV:
         y_coords = gt[3] + (np.arange(rows, dtype=np.float64) + 0.5) * gt[5]
         return raw_hh, raw_hv, x_coords, y_coords, epsg
 
+    @staticmethod
+    def _open_h5_readonly(h5_path: Path):
+        """Opens HDF5 read-only with file locking disabled for s3fs/FUSE safety."""
+        try:
+            return h5py.File(h5_path, "r", locking=False)
+        except TypeError:
+            return h5py.File(h5_path, "r")
+
+    def _acquire_remote_h5(self, title: str, asf_prod) -> Optional[Path]:
+        """Acquires a NISAR HDF5 granule from NASA ASF DAAC (or existing temp cache)."""
+        h5_path = None
+        expected_h5 = self.temp_dir / f"{title}.h5"
+        p_fn = asf_prod.properties.get("fileName") if asf_prod else f"{title}.h5"
+        target_dest = self.temp_dir / p_fn
+
+        # Check if granule is already fully downloaded in temp_dir
+        if target_dest.exists() and target_dest.stat().st_size > 10 * 1024 * 1024:
+            return target_dest
+        if expected_h5.exists() and expected_h5.stat().st_size > 10 * 1024 * 1024:
+            return expected_h5
+
+        # 1. Primary method: high-speed curl / TEA HTTP/2 streaming download
+        remote_url = self.product.get("url")
+        if remote_url and str(remote_url).startswith(("http://", "https://")):
+            dl_res = self._download_h5(remote_url, target_dest)
+            if dl_res is not None and dl_res.exists():
+                return dl_res
+
+        # 2. Secondary fallback: asf_prod.download with primed session
+        if asf_prod is not None:
+            try:
+                asf_prod.download(path=str(self.temp_dir), session=self.session)
+                if target_dest.exists() and target_dest.stat().st_size > 10 * 1024 * 1024:
+                    h5_path = target_dest
+                elif expected_h5.exists() and expected_h5.stat().st_size > 10 * 1024 * 1024:
+                    h5_path = expected_h5
+            except Exception as e:
+                logging.warning(f"asf_search download fallback also failed for {title}: {e}")
+
+        if h5_path is None or not h5_path.exists():
+            candidates = [f for f in self.temp_dir.glob(f"*{title}*.h5") if f.stat().st_size > 10 * 1024 * 1024]
+            if candidates:
+                h5_path = candidates[0]
+        return h5_path
+
     def process(self) -> List[Path]:
         title = self.product.get("title", "nisar_scene")
         asf_prod = self.product.get("asf_product")
         local_h5 = self.product.get("local_h5")
+        remote_url = self.product.get("url")
+        has_remote = bool(remote_url and str(remote_url).startswith(("http://", "https://"))) or (asf_prod is not None)
 
         scene_out_dir = self.temp_dir / title
         expected_layers = ["HHHH_gamma0.tif", "HVHV_gamma0.tif", "RVI_L.tif", "ratio_HH_HV.tif"]
@@ -570,49 +622,61 @@ class DownloadAndExtractGCOV:
 
         h5_path = None
         is_local_archive = False
+        grid_data = None
 
         try:
-            if local_h5 and Path(local_h5).exists():
-                h5_path = Path(local_h5)
-                is_local_archive = True
-                logging.info(f"Reading local NISAR HDF5 archive: {h5_path.name}")
+            if local_h5:
+                local_path = Path(local_h5)
+                local_exists = False
+                last_err: Optional[Exception] = None
+                try:
+                    local_exists = local_path.exists()
+                except OSError as e:
+                    last_err = e
+                    logging.warning(f"Could not stat local NISAR HDF5 archive {local_path}: {e}")
+
+                if local_exists:
+                    logging.info(f"Reading local NISAR HDF5 archive: {local_path.name}")
+                    retries = max(1, getattr(self, "local_read_retries", 2))
+                    retry_delay = max(0.0, getattr(self, "local_retry_delay", 3.0))
+                    for attempt in range(1, retries + 1):
+                        try:
+                            grid_data = self._read_h5_grids(local_path)
+                            h5_path = local_path
+                            is_local_archive = True
+                            break
+                        except Exception as e:
+                            last_err = e
+                            logging.warning(
+                                f"Local NISAR HDF5 read attempt {attempt}/{retries} failed for {local_path.name}: {e}"
+                            )
+                            if attempt < retries and retry_delay > 0:
+                                time.sleep(retry_delay)
+
+                if grid_data is None:
+                    if has_remote:
+                        reason = f"{last_err}" if last_err is not None else "file not found"
+                        logging.warning(
+                            f"Local NISAR archive read failed for {title} ({reason}); "
+                            f"falling back to NASA ASF DAAC download..."
+                        )
+                        h5_path = self._acquire_remote_h5(title, asf_prod)
+                    else:
+                        logging.error(
+                            f"Failed to read local NISAR HDF5 archive {local_path} and no remote ASF fallback URL is available."
+                        )
+                        return []
             else:
                 logging.info(f"Downloading NISAR granule: {title}")
-                expected_h5 = self.temp_dir / f"{title}.h5"
-                p_fn = asf_prod.properties.get("fileName") if asf_prod else f"{title}.h5"
-                target_dest = self.temp_dir / p_fn
+                h5_path = self._acquire_remote_h5(title, asf_prod)
 
-                # Check if granule is already fully downloaded in temp_dir
-                if target_dest.exists() and target_dest.stat().st_size > 10 * 1024 * 1024:
-                    h5_path = target_dest
-                elif expected_h5.exists() and expected_h5.stat().st_size > 10 * 1024 * 1024:
-                    h5_path = expected_h5
+            if grid_data is None:
+                if not h5_path or not h5_path.exists():
+                    logging.error(f"Failed to locate or download H5 file for {title}")
+                    return []
+                grid_data = self._read_h5_grids(h5_path)
 
-                # 1. Primary method: high-speed curl / TEA HTTP/2 streaming download
-                if (h5_path is None or not h5_path.exists()) and self.product.get("url"):
-                    h5_path = self._download_h5(self.product["url"], target_dest)
-
-                # 2. Secondary fallback: asf_prod.download with primed session
-                if (h5_path is None or not h5_path.exists()) and asf_prod is not None:
-                    try:
-                        asf_prod.download(path=str(self.temp_dir), session=self.session)
-                        if target_dest.exists() and target_dest.stat().st_size > 10 * 1024 * 1024:
-                            h5_path = target_dest
-                        elif expected_h5.exists() and expected_h5.stat().st_size > 10 * 1024 * 1024:
-                            h5_path = expected_h5
-                    except Exception as e:
-                        logging.warning(f"asf_search download fallback also failed for {title}: {e}")
-
-                if h5_path is None or not h5_path.exists():
-                    candidates = [f for f in self.temp_dir.glob(f"*{title}*.h5") if f.stat().st_size > 10 * 1024 * 1024]
-                    if candidates:
-                        h5_path = candidates[0]
-
-            if not h5_path or not h5_path.exists():
-                logging.error(f"Failed to locate or download H5 file for {title}")
-                return []
-
-            raw_hh, raw_hv, x_coords, y_coords, epsg = self._read_h5_grids(h5_path)
+            raw_hh, raw_hv, x_coords, y_coords, epsg = grid_data
 
             swath_footprint = (~np.isnan(raw_hh)) & (~np.isnan(raw_hv))
             if np.any(swath_footprint):
