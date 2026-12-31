@@ -2,6 +2,7 @@ auxiliary_files/
 workingDir/
 workingDirs/
 eodata/
+tests/
 docs/
 bin/
 venv/
