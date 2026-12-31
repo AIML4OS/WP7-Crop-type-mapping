@@ -34,6 +34,8 @@ from scipy.ndimage import (
     uniform_filter1d
 )
 
+from nisar_asf_search import is_winter_dormancy_date
+
 
 class MosaicNISAR:
     """
@@ -671,7 +673,8 @@ def stack_nisar_timeseries(
     target_grid: Optional[Dict] = None,
     convert_gamma0_to_db: bool = True,
     build_overviews: bool = True,
-    cleanup_mosaics: bool = False
+    cleanup_mosaics: bool = False,
+    exclude_winter: bool = False,
 ) -> Optional[Path]:
     """
     Stacks all chronological NISAR cycle/date folders (`mosaic_base_dir/YYYYMMDD/`)
@@ -691,6 +694,24 @@ def stack_nisar_timeseries(
         d for d in mosaic_base_dir.iterdir()
         if d.is_dir() and len(d.name) == 8 and d.name.isdigit() and (d / "HHHH_gamma0.tif").exists()
     ])
+    if exclude_winter and date_dirs:
+        kept_dirs = []
+        skipped_winter = 0
+        for d in date_dirs:
+            try:
+                dt_obj = datetime.datetime.strptime(d.name, "%Y%m%d").date()
+                if is_winter_dormancy_date(dt_obj):
+                    skipped_winter += 1
+                    continue
+            except ValueError:
+                pass
+            kept_dirs.append(d)
+        if skipped_winter > 0:
+            logging.info(
+                f"Skipped {skipped_winter} winter dormancy cycle mosaic(s) during stacking "
+                f"(Dec 1 - Feb 14; exclude_winter=True)."
+            )
+        date_dirs = kept_dirs
     if not date_dirs:
         logging.warning(f"No valid NISAR date mosaic directories found in {mosaic_base_dir}")
         return None

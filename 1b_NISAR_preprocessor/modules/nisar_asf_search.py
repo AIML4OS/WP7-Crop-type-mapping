@@ -872,6 +872,11 @@ def _extract_nisar_date_and_start(
     return None, None
 
 
+def is_winter_dormancy_date(d: datetime.date) -> bool:
+    """Returns True for winter freeze/dormancy dates (Dec 1 – Feb 14), matching Sentinel-1."""
+    return d.month == 12 or d.month == 1 or (d.month == 2 and d.day <= 14)
+
+
 def _extract_nisar_path_number(title: str) -> Optional[int]:
     """Extracts relative track/path number from a NISAR granule name."""
     parts = (title or "").split("_")
@@ -1179,6 +1184,7 @@ class FindNisarASF:
         product_type: str = "GCOV",
         aoi_wkt: Optional[str] = None,
         flight_direction: Optional[str] = None,
+        exclude_winter: bool = False,
     ) -> List[Dict]:
         """
         Scans local repository (e.g., `/eodata/NISAR`) for pre-staged NISAR `.h5` granules.
@@ -1213,11 +1219,16 @@ class FindNisarASF:
             if d_val is not None:
                 if not (start_date <= d_val <= end_date):
                     return
+                if exclude_winter and is_winter_dormancy_date(d_val):
+                    return
             else:
                 if not _safe_is_file(h5_file):
                     return
                 try:
-                    start_str = datetime.datetime.fromtimestamp(h5_file.stat().st_mtime).strftime("%Y-%m-%dT00:00:00Z")
+                    mtime_dt = datetime.datetime.fromtimestamp(h5_file.stat().st_mtime)
+                    if exclude_winter and is_winter_dormancy_date(mtime_dt.date()):
+                        return
+                    start_str = mtime_dt.strftime("%Y-%m-%dT00:00:00Z")
                 except OSError:
                     return
 
@@ -1248,6 +1259,15 @@ class FindNisarASF:
             month_days_cache: Dict[Tuple[str, str, str], set] = {}
             cur_date = start_date
             while cur_date <= end_date:
+                if exclude_winter and is_winter_dormancy_date(cur_date):
+                    next_year = cur_date.year if (cur_date.month == 1 or (cur_date.month == 2 and cur_date.day <= 14)) else cur_date.year + 1
+                    target_date = datetime.date(next_year, 2, 15)
+                    logging.info(
+                        f"Skipping winter dormancy period ({cur_date.isoformat()} to "
+                        f"{datetime.date(next_year, 2, 14).isoformat()}). Resuming scan at {target_date.isoformat()}..."
+                    )
+                    cur_date = target_date
+                    continue
                 yyyy = f"{cur_date.year:04d}"
                 mm = f"{cur_date.month:02d}"
                 dd = f"{cur_date.day:02d}"
@@ -1328,7 +1348,8 @@ class FindNisarASF:
         flight_direction: Optional[str] = "DESCENDING",
         session=None,
         local_dir: Optional[Path] = None,
-        source: str = "auto"
+        source: str = "auto",
+        exclude_winter: bool = False,
     ) -> List[Dict]:
         """
         Discovers NISAR products according to `source`:
@@ -1349,7 +1370,8 @@ class FindNisarASF:
                 return []
             return self.search_local_h5(
                 local_path, start_date, end_date, product_type,
-                aoi_wkt=geometry_wkt, flight_direction=flight_direction
+                aoi_wkt=geometry_wkt, flight_direction=flight_direction,
+                exclude_winter=exclude_winter,
             )
 
         start_str = start_date.strftime("%Y-%m-%dT00:00:00Z")
@@ -1465,6 +1487,21 @@ class FindNisarASF:
                 logging.info(f"No NISAR granules found for {f_dir_norm}; automatically checking {fallback_dir} pass...")
                 products = _query_asf_direction(fallback_dir)
 
+        if exclude_winter and products:
+            kept = []
+            dropped = 0
+            for prod in products:
+                d_val, _ = _extract_nisar_date_and_start(prod.get("title", ""), prod.get("start_time"))
+                if d_val is not None and is_winter_dormancy_date(d_val):
+                    dropped += 1
+                    continue
+                kept.append(prod)
+            if dropped > 0:
+                logging.info(
+                    f"Excluded {dropped} NISAR winter dormancy granules (Dec 1 - Feb 14; exclude_winter=True)."
+                )
+            products = kept
+
         if src_mode == "auto" and local_available:
             if products:
                 lookup_cache: Dict = {}
@@ -1493,7 +1530,8 @@ class FindNisarASF:
                 )
                 return self.search_local_h5(
                     local_path, start_date, end_date, product_type,
-                    aoi_wkt=geometry_wkt, flight_direction=flight_direction
+                    aoi_wkt=geometry_wkt, flight_direction=flight_direction,
+                    exclude_winter=exclude_winter,
                 )
 
         return products

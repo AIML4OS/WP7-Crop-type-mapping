@@ -383,6 +383,148 @@ class TestNisarFixes(unittest.TestCase):
             # Local archive file must never be unlinked
             self.assertTrue(local_dummy.exists())
 
+    def test_nisar_winter_dormancy_date_boundaries(self):
+        self.assertFalse(nisar_asf_search.is_winter_dormancy_date(datetime.date(2025, 11, 30)))
+        self.assertTrue(nisar_asf_search.is_winter_dormancy_date(datetime.date(2025, 12, 1)))
+        self.assertTrue(nisar_asf_search.is_winter_dormancy_date(datetime.date(2025, 12, 31)))
+        self.assertTrue(nisar_asf_search.is_winter_dormancy_date(datetime.date(2026, 1, 15)))
+        self.assertTrue(nisar_asf_search.is_winter_dormancy_date(datetime.date(2026, 2, 14)))
+        self.assertFalse(nisar_asf_search.is_winter_dormancy_date(datetime.date(2026, 2, 15)))
+
+    def test_nisar_search_excludes_winter_in_local_and_auto_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "NISAR"
+            poland_kml = (
+                '<kml xmlns:ns0="http://www.google.com/kml/ext/2.2">'
+                "<Document><GroundOverlay><ns0:LatLonQuad>"
+                "<coordinates>15.4,50.5 21.0,50.5 21.0,53.9 15.4,53.9</coordinates>"
+                "</ns0:LatLonQuad></GroundOverlay></Document></kml>"
+            )
+            dates = [
+                (datetime.date(2025, 11, 30), "030"),
+                (datetime.date(2025, 12, 5), "031"),
+                (datetime.date(2026, 1, 15), "034"),
+                (datetime.date(2026, 2, 14), "036"),
+                (datetime.date(2026, 2, 15), "037"),
+            ]
+            titles = []
+            fake_results = []
+
+            class _FakeRes:
+                def __init__(self, scene_name, start_time, url):
+                    self.properties = {
+                        "sceneName": scene_name,
+                        "startTime": start_time,
+                        "stopTime": start_time,
+                        "url": url,
+                        "bytes": 1024,
+                        "flightDirection": "DESCENDING",
+                        "pathNumber": 80,
+                    }
+                    self.geometry = {
+                        "type": "Polygon",
+                        "coordinates": [[[18.0, 51.0], [20.0, 51.0], [20.0, 53.0], [18.0, 53.0], [18.0, 51.0]]],
+                    }
+
+            for d_obj, cyc in dates:
+                ds = d_obj.strftime("%Y%m%d")
+                t_name = f"NISAR_L2_PR_GCOV_{cyc}_080_D_062_2005_DHDH_A_{ds}T180743_{ds}T180817_P05036_N_F_J_001"
+                titles.append(t_name)
+                g_dir = (
+                    repo / "L-SAR" / "NISAR_L2_GCOV_V1"
+                    / f"{d_obj.year:04d}" / f"{d_obj.month:02d}" / f"{d_obj.day:02d}" / t_name
+                )
+                g_dir.mkdir(parents=True)
+                (g_dir / f"{t_name}.h5").write_bytes(b"dummy")
+                (g_dir / f"{t_name}_LATLON.kml").write_text(poland_kml, encoding="utf-8")
+                fake_results.append(
+                    _FakeRes(t_name, f"{d_obj.isoformat()}T18:07:43Z", f"https://datapool.asf.alaska.edu/{t_name}.h5")
+                )
+
+            pl_wkt = "POLYGON((18.0 51.0, 20.5 51.0, 20.5 53.0, 18.0 53.0, 18.0 51.0))"
+            expected_kept = {titles[0], titles[4]}
+
+            hits_no_winter = nisar_asf_search.FindNisarASF.search_local_h5(
+                repo, datetime.date(2025, 11, 1), datetime.date(2026, 3, 1),
+                product_type="GCOV", aoi_wkt=pl_wkt, flight_direction="DESCENDING", exclude_winter=True,
+            )
+            self.assertEqual({h["title"] for h in hits_no_winter}, expected_kept)
+
+            hits_all = nisar_asf_search.FindNisarASF.search_local_h5(
+                repo, datetime.date(2025, 11, 1), datetime.date(2026, 3, 1),
+                product_type="GCOV", aoi_wkt=pl_wkt, flight_direction="DESCENDING", exclude_winter=False,
+            )
+            self.assertEqual(len(hits_all), 5)
+
+            finder = nisar_asf_search.FindNisarASF()
+            with mock.patch.object(nisar_asf_search.asf, "geo_search", return_value=fake_results):
+                auto_no_winter = finder.search_products(
+                    geometry_wkt=pl_wkt,
+                    start_date=datetime.date(2025, 11, 1),
+                    end_date=datetime.date(2026, 3, 1),
+                    product_type="GCOV",
+                    flight_direction="DESCENDING",
+                    local_dir=repo,
+                    source="auto",
+                    exclude_winter=True,
+                )
+            self.assertEqual({p["title"] for p in auto_no_winter}, expected_kept)
+            self.assertTrue(all(p.get("local_h5") is not None for p in auto_no_winter))
+
+    def test_nisar_stack_timeseries_excludes_winter_mosaics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            mosaic_base = tmp_dir / "mosaics"
+            drv = gdal.GetDriverByName("GTiff")
+            srs = osr.SpatialReference()
+            srs.ImportFromEPSG(3857)
+            proj = srs.ExportToWkt()
+            gt = (500000.0, 10.0, 0.0, 6800080.0, 0.0, -10.0)
+
+            for d_str in ("20251120", "20251205", "20260115", "20260214", "20260215"):
+                d_dir = mosaic_base / d_str
+                d_dir.mkdir(parents=True)
+                for fname, val in (
+                    ("HHHH_gamma0.tif", 0.25),
+                    ("HVHV_gamma0.tif", 0.06),
+                    ("RVI_L.tif", 0.77),
+                    ("ratio_HH_HV.tif", 4.16),
+                ):
+                    ds = drv.Create(str(d_dir / fname), 8, 8, 1, gdal.GDT_Float32)
+                    ds.SetGeoTransform(gt)
+                    ds.SetProjection(proj)
+                    ds.GetRasterBand(1).SetNoDataValue(0.0)
+                    ds.GetRasterBand(1).WriteArray(np.full((8, 8), val, dtype=np.float32))
+                    ds.FlushCache()
+                    ds = None
+
+            out_excl = tmp_dir / "stack_no_winter.tif"
+            nisar_mosaic_stack.stack_nisar_timeseries(
+                mosaic_base_dir=mosaic_base,
+                output_stack_tif=out_excl,
+                build_overviews=False,
+                exclude_winter=True,
+            )
+            ds_excl = gdal.Open(str(out_excl))
+            self.assertEqual(ds_excl.RasterCount, 8)
+            descs = [ds_excl.GetRasterBand(i).GetDescription() for i in range(1, ds_excl.RasterCount + 1)]
+            ds_excl = None
+            self.assertTrue(any("20Nov2025" in d for d in descs))
+            self.assertTrue(any("15Feb2026" in d for d in descs))
+            for forbidden in ("Dec2025", "Jan2026", "14Feb2026"):
+                self.assertFalse(any(forbidden in d for d in descs))
+
+            out_all = tmp_dir / "stack_all.tif"
+            nisar_mosaic_stack.stack_nisar_timeseries(
+                mosaic_base_dir=mosaic_base,
+                output_stack_tif=out_all,
+                build_overviews=False,
+                exclude_winter=False,
+            )
+            ds_all = gdal.Open(str(out_all))
+            self.assertEqual(ds_all.RasterCount, 20)
+            ds_all = None
+
 
 if __name__ == "__main__":
     unittest.main()

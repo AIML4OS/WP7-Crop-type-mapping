@@ -23,10 +23,10 @@ Execution Examples:
   python run_nisar_preprocessor.py
 
   # 2. Full pipeline for a specific orbit track (e.g. Netherlands Orbit 88):
-  python run_nisar_preprocessor.py --track NL/orbit_88 -s 2025-10-15 -e 2026-09-15 --stage A
+  python run_nisar_preprocessor.py --track NL/orbit_88 -s 2025-10-15 -e 2026-09-15 --exclude_winter --stage A
 
   # 3. Full pipeline for all discovered orbits of a country (e.g. Poland or Portugal):
-  python run_nisar_preprocessor.py --country PL -s 2025-10-15 -e 2026-09-15 --stage A
+  python run_nisar_preprocessor.py --country PL -s 2025-10-15 -e 2026-09-15 --exclude_winter --stage A
 
   # 4. Run only Stage 3 (Re-stack existing cycle mosaics into S1-aligned BigTIFF):
   python run_nisar_preprocessor.py --track PT/orbit_52 --stage 3
@@ -131,7 +131,8 @@ class NISARPreprocessorPipeline:
         source: str = "auto",
         overwrite: bool = False,
         threads: int = 4,
-        keep_h5: bool = False
+        keep_h5: bool = False,
+        exclude_winter: bool = False
     ):
         self.country = country.upper()
         self.orbit = int(orbit) if orbit is not None else None
@@ -139,6 +140,8 @@ class NISARPreprocessorPipeline:
         self.track_dir = (BASE_DIR / self.country / f"orbit_{self.orbit}") if self.orbit else (BASE_DIR / self.country)
         self.config = load_nisar_config(config_file)
         self.source = (source or "auto").lower()
+        self.exclude_winter = bool(exclude_winter or self.config.get("exclude_winter", False))
+        self.config["exclude_winter"] = self.exclude_winter
         if grouping_mode:
             self.config["grouping_mode"] = grouping_mode
         if overwrite:
@@ -336,8 +339,9 @@ class NISARPreprocessorPipeline:
         )
 
     def run(self, stage: str = "A"):
+        winter_str = " [Excluding Winter 01.12-14.02]" if self.exclude_winter else ""
         logging.info(f"\n============================================================")
-        logging.info(f" AIML CropMapper Cloud - NISAR L-Band SAR Preprocessor")
+        logging.info(f" AIML CropMapper Cloud - NISAR L-Band SAR Preprocessor{winter_str}")
         logging.info(f" Target Track : {self.track}")
         logging.info(f" Time Window  : {self.start_date} -> {self.end_date}")
         logging.info(f" Stage        : {stage}")
@@ -364,7 +368,8 @@ class NISARPreprocessorPipeline:
                 flight_direction=self.config.get("flight_direction", "DESCENDING"),
                 session=session,
                 local_dir=local_repo,
-                source=self.source
+                source=self.source,
+                exclude_winter=self.exclude_winter
             )
             if not products:
                 logging.warning(
@@ -384,7 +389,7 @@ class NISARPreprocessorPipeline:
             )
             processor.stage_1_and_2_extract_and_mosaic(stage=stage_u)
             if stage_u == "A":
-                processor.stage_3_stack_timeseries(self.start_date, self.end_date)
+                processor.stage_3_stack_timeseries(self.start_date, self.end_date, exclude_winter=self.exclude_winter)
         elif stage_u == "3":
             processor = CalculateTrackNISAR(
                 list_to_download=[],
@@ -395,7 +400,7 @@ class NISARPreprocessorPipeline:
                 session=None,
                 cutline_shp=cutline_shp
             )
-            processor.stage_3_stack_timeseries(self.start_date, self.end_date)
+            processor.stage_3_stack_timeseries(self.start_date, self.end_date, exclude_winter=self.exclude_winter)
 
 
 def interactive_wizard():
@@ -420,6 +425,8 @@ def interactive_wizard():
     stage = input(" Enter Stage ('A' for All, '1' Extract, '2' Mosaic, '3' Stack) [A]: ").strip().upper() or "A"
     threads_in = input(" Enter Worker Threads [4]: ").strip()
     threads_val = int(threads_in) if threads_in.isdigit() else 4
+    winter_ans = input(" Exclude winter dormancy period 01.12-14.02? [Y/n] (default: Y): ").strip().upper()
+    exclude_winter = (winter_ans != "N")
 
     if orbit_val is None and orbits:
         for o_num in orbits:
@@ -429,7 +436,8 @@ def interactive_wizard():
                 start_date=s_date,
                 end_date=e_date,
                 source=source,
-                threads=threads_val
+                threads=threads_val,
+                exclude_winter=exclude_winter
             )
             pipe.run(stage=stage)
     else:
@@ -439,7 +447,8 @@ def interactive_wizard():
             start_date=s_date,
             end_date=e_date,
             source=source,
-            threads=threads_val
+            threads=threads_val,
+            exclude_winter=exclude_winter
         )
         pipe.run(stage=stage)
 
@@ -460,6 +469,7 @@ def main():
     parser.add_argument("--grouping_mode", default=None, choices=["cycle", "dekada", "date"], help="Temporal grouping mode (default: cycle [12-day NISAR orbital cycle])")
     parser.add_argument("--threads", type=int, default=4, help="Number of worker threads (default: 4)")
     parser.add_argument("--keep_h5", action="store_true", help="Retain raw .h5 files after extraction")
+    parser.add_argument("--exclude_winter", action="store_true", help="Exclude winter dormancy period (December 1 to February 14) from processing (default: False)")
     parser.add_argument("-j", "--config", default=None, help="Path to config_nisar.json")
     parser.add_argument("-f", "--overwrite", action="store_true", help="Force overwrite of existing mosaics and stacks")
 
@@ -519,7 +529,8 @@ def main():
             source=args.source,
             overwrite=args.overwrite,
             threads=args.threads,
-            keep_h5=args.keep_h5
+            keep_h5=args.keep_h5,
+            exclude_winter=args.exclude_winter
         )
         pipe.run(stage=args.stage)
     else:
@@ -536,7 +547,8 @@ def main():
                     source=args.source,
                     overwrite=args.overwrite,
                     threads=args.threads,
-                    keep_h5=args.keep_h5
+                    keep_h5=args.keep_h5,
+                    exclude_winter=args.exclude_winter
                 )
                 pipe.run(stage=args.stage)
         else:
@@ -550,7 +562,8 @@ def main():
                 source=args.source,
                 overwrite=args.overwrite,
                 threads=args.threads,
-                keep_h5=args.keep_h5
+                keep_h5=args.keep_h5,
+                exclude_winter=args.exclude_winter
             )
             pipe.run(stage=args.stage)
 

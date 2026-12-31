@@ -32,6 +32,7 @@ from nisar_asf_search import (
     BASE_DIR,
     FindNisarASF,
     get_s1_reference_grid,
+    is_winter_dormancy_date,
     load_country_or_belt_geometry
 )
 from nisar_extract_gcov import DownloadAndExtractGCOV
@@ -316,6 +317,7 @@ class CalculateTrackNISAR:
             else:
                 dedup_map[title] = image
 
+        exclude_winter = bool(self.configuration.get("exclude_winter", False))
         valid_items = []
         for image in dedup_map.values():
             start_time = image.get("start_time")
@@ -328,6 +330,8 @@ class CalculateTrackNISAR:
                 elif isinstance(start_time, (datetime.date, datetime.datetime)):
                     img_date = start_time if isinstance(start_time, datetime.date) else start_time.date()
                 else:
+                    continue
+                if exclude_winter and is_winter_dormancy_date(img_date):
                     continue
                 valid_items.append((img_date, image))
             except Exception:
@@ -549,11 +553,28 @@ class CalculateTrackNISAR:
             else:
                 logging.warning(f"No valid scenes extracted for {desc}. Skipping mosaic.")
 
-    def stage_3_stack_timeseries(self, start_date: Optional[datetime.date] = None, end_date: Optional[datetime.date] = None) -> Optional[Path]:
+    def stage_3_stack_timeseries(
+        self,
+        start_date: Optional[datetime.date] = None,
+        end_date: Optional[datetime.date] = None,
+        exclude_winter: Optional[bool] = None,
+    ) -> Optional[Path]:
+        excl_w = bool(self.configuration.get("exclude_winter", False)) if exclude_winter is None else bool(exclude_winter)
         date_dirs = sorted([
             d.name for d in self.dirs["mosaic"].iterdir()
             if d.is_dir() and len(d.name) == 8 and d.name.isdigit() and (d / "HHHH_gamma0.tif").exists()
         ]) if self.dirs["mosaic"].exists() else []
+        if excl_w and date_dirs:
+            filtered_dirs = []
+            for d_name in date_dirs:
+                try:
+                    dt_obj = datetime.datetime.strptime(d_name, "%Y%m%d").date()
+                    if is_winter_dormancy_date(dt_obj):
+                        continue
+                except ValueError:
+                    pass
+                filtered_dirs.append(d_name)
+            date_dirs = filtered_dirs
 
         if not date_dirs:
             logging.warning(f"No NISAR cycle mosaics available to stack in {self.dirs['mosaic']}")
@@ -580,7 +601,8 @@ class CalculateTrackNISAR:
             target_grid=self.target_grid,
             convert_gamma0_to_db=convert_to_db,
             build_overviews=True,
-            cleanup_mosaics=cleanup_mosaics
+            cleanup_mosaics=cleanup_mosaics,
+            exclude_winter=excl_w,
         )
 
         if stacked and stacked.exists():

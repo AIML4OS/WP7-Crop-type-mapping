@@ -49,8 +49,8 @@ All output stacks are co-registered pixel-for-pixel to the **Sentinel-1** and **
 # 1. Launch interactive setup wizard (zero arguments):
 python 1b_NISAR_preprocessor/run_nisar_preprocessor.py
 
-# 2. Run full NISAR preprocessing for a single orbit track (aligned 1:1 with S1/S2 stack):
-python 1b_NISAR_preprocessor/run_nisar_preprocessor.py --track NL/orbit_88 --source auto -s 2025-10-15 -e 2026-09-15 --stage A --threads 4
+# 2. Run full NISAR preprocessing for a single orbit track (aligned 1:1 with S1/S2 stack, excluding winter):
+python 1b_NISAR_preprocessor/run_nisar_preprocessor.py --track NL/orbit_88 --source auto -s 2025-10-15 -e 2026-09-15 --exclude_winter --stage A --threads 4
 
 # 3. Run full NISAR preprocessing across all orbits of a country from NASA ASF DAAC:
 python 1b_NISAR_preprocessor/run_nisar_preprocessor.py --country PL --source asf -s 2025-10-15 -e 2026-09-15 --stage A --threads 4
@@ -78,6 +78,7 @@ python 1b_NISAR_preprocessor/run_nisar_preprocessor.py --track PT/orbit_52 --sta
 | `--grouping_mode` | Temporal grouping mode: `cycle` (12-day NISAR orbital cycle), `dekada`, or `date`. | `cycle` |
 | `--threads` | Number of parallel worker threads. | `4` |
 | `--keep_h5` | Retain raw `.h5` files in `_temp_nisar_h5/` after extraction. | `False` |
+| `--exclude_winter` | Exclude winter freeze/dormancy dates between December 1 and February 14. | `False` |
 | `-j, --config` | Path to custom JSON configuration file. | `config_nisar.json` |
 | `-f, --overwrite` | Force overwrite of existing intermediate mosaics and final stacks. | `False` |
 
