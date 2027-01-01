@@ -667,6 +667,39 @@ class MosaicNISAR:
         return created_files
 
 
+def _verify_nisar_stack_integrity(
+    stack_tif: Path,
+    expected_bands: int,
+    expected_cols: int,
+    expected_rows: int,
+) -> bool:
+    """Verifies that a stacked NISAR BigTIFF opens cleanly in GDAL with exact expected geometry and bands."""
+    if not stack_tif or not stack_tif.exists() or stack_tif.stat().st_size <= 0:
+        return False
+    ds = None
+    try:
+        ds = gdal.Open(str(stack_tif), gdal.GA_ReadOnly)
+        if ds is None:
+            return False
+        if ds.RasterCount != expected_bands or ds.RasterXSize != expected_cols or ds.RasterYSize != expected_rows:
+            return False
+        if not ds.GetProjection():
+            return False
+        for b_idx in (1, expected_bands):
+            b = ds.GetRasterBand(b_idx)
+            if b is None or not b.GetDescription():
+                return False
+            sample = b.ReadAsArray(0, 0, 1, 1)
+            if sample is None:
+                return False
+        return True
+    except Exception as e:
+        logging.warning(f"NISAR stack integrity check failed for {stack_tif.name}: {e}")
+        return False
+    finally:
+        ds = None
+
+
 def stack_nisar_timeseries(
     mosaic_base_dir: Path,
     output_stack_tif: Path,
@@ -896,11 +929,21 @@ def stack_nisar_timeseries(
             ds_ovr = None
             print()
 
-    if cleanup_mosaics and output_stack_tif.exists() and output_stack_tif.stat().st_size > 1024 * 1024:
-        try:
-            shutil.rmtree(mosaic_base_dir, ignore_errors=True)
-        except Exception:
-            pass
+    if cleanup_mosaics:
+        if _verify_nisar_stack_integrity(output_stack_tif, total_bands, cols, rows):
+            logging.info(
+                f"Auto-cleanup: verified {output_stack_tif.name} ({total_bands} bands, {cols}x{rows} px); "
+                f"removing intermediate mosaics directory {mosaic_base_dir}..."
+            )
+            try:
+                shutil.rmtree(mosaic_base_dir, ignore_errors=True)
+            except Exception as e:
+                logging.warning(f"Could not fully remove {mosaic_base_dir}: {e}")
+        else:
+            logging.warning(
+                f"Skipping auto-cleanup: {output_stack_tif.name} failed GDAL integrity verification. "
+                f"Preserving {mosaic_base_dir}."
+            )
 
     logging.info(f"SUCCESS: NISAR Multi-Temporal Stack created at {output_stack_tif} ({total_bands} bands across {len(date_dirs)} dates)!")
     return output_stack_tif

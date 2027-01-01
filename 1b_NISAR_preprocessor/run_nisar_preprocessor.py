@@ -23,10 +23,10 @@ Execution Examples:
   python run_nisar_preprocessor.py
 
   # 2. Full pipeline for a specific orbit track (e.g. Netherlands Orbit 88):
-  python run_nisar_preprocessor.py --track NL/orbit_88 -s 2025-10-15 -e 2026-09-15 --exclude_winter --stage A
+  python run_nisar_preprocessor.py --track NL/orbit_88 -s 2025-10-15 -e 2026-09-15 --exclude_winter --stage A --cleanup
 
   # 3. Full pipeline for all discovered orbits of a country (e.g. Poland or Portugal):
-  python run_nisar_preprocessor.py --country PL -s 2025-10-15 -e 2026-09-15 --exclude_winter --stage A
+  python run_nisar_preprocessor.py --country PL -s 2025-10-15 -e 2026-09-15 --exclude_winter --stage A --cleanup
 
   # 4. Run only Stage 3 (Re-stack existing cycle mosaics into S1-aligned BigTIFF):
   python run_nisar_preprocessor.py --track PT/orbit_52 --stage 3
@@ -113,7 +113,8 @@ def load_nisar_config(config_path: Optional[Path] = None) -> dict:
         "border_trim_pixels": 8,
         "blend_width_pixels": 350,
         "min_aoi_coverage_pct": 98.5,
-        "min_track_coverage_pct": 35.0
+        "min_track_coverage_pct": 35.0,
+        "cleanup_cycle_mosaics": False
     }
 
 
@@ -132,7 +133,8 @@ class NISARPreprocessorPipeline:
         overwrite: bool = False,
         threads: int = 4,
         keep_h5: bool = False,
-        exclude_winter: bool = False
+        exclude_winter: bool = False,
+        cleanup: Optional[bool] = None
     ):
         self.country = country.upper()
         self.orbit = int(orbit) if orbit is not None else None
@@ -142,6 +144,8 @@ class NISARPreprocessorPipeline:
         self.source = (source or "auto").lower()
         self.exclude_winter = bool(exclude_winter or self.config.get("exclude_winter", False))
         self.config["exclude_winter"] = self.exclude_winter
+        self.cleanup = bool(self.config.get("cleanup_cycle_mosaics", False)) if cleanup is None else bool(cleanup)
+        self.config["cleanup_cycle_mosaics"] = self.cleanup
         if grouping_mode:
             self.config["grouping_mode"] = grouping_mode
         if overwrite:
@@ -340,8 +344,9 @@ class NISARPreprocessorPipeline:
 
     def run(self, stage: str = "A"):
         winter_str = " [Excluding Winter 01.12-14.02]" if self.exclude_winter else ""
+        cleanup_str = " [Cleanup ON]" if self.cleanup else ""
         logging.info(f"\n============================================================")
-        logging.info(f" AIML CropMapper Cloud - NISAR L-Band SAR Preprocessor{winter_str}")
+        logging.info(f" AIML CropMapper Cloud - NISAR L-Band SAR Preprocessor{winter_str}{cleanup_str}")
         logging.info(f" Target Track : {self.track}")
         logging.info(f" Time Window  : {self.start_date} -> {self.end_date}")
         logging.info(f" Stage        : {stage}")
@@ -404,7 +409,7 @@ class NISARPreprocessorPipeline:
             )
             processor.stage_1_and_2_extract_and_mosaic(stage=stage_u)
             if stage_u == "A":
-                processor.stage_3_stack_timeseries(self.start_date, self.end_date, exclude_winter=self.exclude_winter)
+                processor.stage_3_stack_timeseries(self.start_date, self.end_date, exclude_winter=self.exclude_winter, cleanup=self.cleanup)
         elif stage_u == "3":
             processor = CalculateTrackNISAR(
                 list_to_download=[],
@@ -415,7 +420,7 @@ class NISARPreprocessorPipeline:
                 session=None,
                 cutline_shp=cutline_shp
             )
-            processor.stage_3_stack_timeseries(self.start_date, self.end_date, exclude_winter=self.exclude_winter)
+            processor.stage_3_stack_timeseries(self.start_date, self.end_date, exclude_winter=self.exclude_winter, cleanup=self.cleanup)
 
 
 def interactive_wizard():
@@ -442,6 +447,8 @@ def interactive_wizard():
     threads_val = int(threads_in) if threads_in.isdigit() else 4
     winter_ans = input(" Exclude winter dormancy period 01.12-14.02? [Y/n] (default: Y): ").strip().upper()
     exclude_winter = (winter_ans != "N")
+    cleanup_ans = input(" Remove intermediate cycle mosaics & temp files after verified Stage 3 stack? [Y/n] (default: Y): ").strip().upper()
+    cleanup_val = (cleanup_ans != "N")
 
     if orbit_val is None and orbits:
         for o_num in orbits:
@@ -452,7 +459,8 @@ def interactive_wizard():
                 end_date=e_date,
                 source=source,
                 threads=threads_val,
-                exclude_winter=exclude_winter
+                exclude_winter=exclude_winter,
+                cleanup=cleanup_val
             )
             pipe.run(stage=stage)
     else:
@@ -463,7 +471,8 @@ def interactive_wizard():
             end_date=e_date,
             source=source,
             threads=threads_val,
-            exclude_winter=exclude_winter
+            exclude_winter=exclude_winter,
+            cleanup=cleanup_val
         )
         pipe.run(stage=stage)
 
@@ -485,6 +494,8 @@ def main():
     parser.add_argument("--threads", type=int, default=4, help="Number of worker threads (default: 4)")
     parser.add_argument("--keep_h5", action="store_true", help="Retain raw .h5 files after extraction")
     parser.add_argument("--exclude_winter", action="store_true", help="Exclude winter dormancy period (December 1 to February 14) from processing (default: False)")
+    parser.add_argument("--cleanup", action="store_true", help="Remove intermediate nisar_cycle_mosaics and temp_nisar_extracted directories after verified Stage 3 BigTIFF creation (overrides config)")
+    parser.add_argument("--no_cleanup", action="store_true", help="Preserve intermediate nisar_cycle_mosaics and temp_nisar_extracted directories even if enabled in config_nisar.json")
     parser.add_argument("-j", "--config", default=None, help="Path to config_nisar.json")
     parser.add_argument("-f", "--overwrite", action="store_true", help="Force overwrite of existing mosaics and stacks")
 
@@ -532,6 +543,7 @@ def main():
         parser.error("Either --track (-t) or --country (-c) must be specified.")
 
     cfg_path = Path(args.config) if args.config else None
+    cleanup_override = True if args.cleanup else (False if args.no_cleanup else None)
 
     if orbit is not None:
         pipe = NISARPreprocessorPipeline(
@@ -545,7 +557,8 @@ def main():
             overwrite=args.overwrite,
             threads=args.threads,
             keep_h5=args.keep_h5,
-            exclude_winter=args.exclude_winter
+            exclude_winter=args.exclude_winter,
+            cleanup=cleanup_override
         )
         pipe.run(stage=args.stage)
     else:
@@ -563,7 +576,8 @@ def main():
                     overwrite=args.overwrite,
                     threads=args.threads,
                     keep_h5=args.keep_h5,
-                    exclude_winter=args.exclude_winter
+                    exclude_winter=args.exclude_winter,
+                    cleanup=cleanup_override
                 )
                 pipe.run(stage=args.stage)
         else:
@@ -578,7 +592,8 @@ def main():
                 overwrite=args.overwrite,
                 threads=args.threads,
                 keep_h5=args.keep_h5,
-                exclude_winter=args.exclude_winter
+                exclude_winter=args.exclude_winter,
+                cleanup=cleanup_override
             )
             pipe.run(stage=args.stage)
 

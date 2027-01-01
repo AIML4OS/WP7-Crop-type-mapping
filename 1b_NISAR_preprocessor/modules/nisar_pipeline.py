@@ -576,6 +576,7 @@ class CalculateTrackNISAR:
         start_date: Optional[datetime.date] = None,
         end_date: Optional[datetime.date] = None,
         exclude_winter: Optional[bool] = None,
+        cleanup: Optional[bool] = None,
     ) -> Optional[Path]:
         excl_w = bool(self.configuration.get("exclude_winter", False)) if exclude_winter is None else bool(exclude_winter)
         date_dirs = sorted([
@@ -609,7 +610,7 @@ class CalculateTrackNISAR:
         out_stack_tif = self.dirs["stacks"] / f"{prefix}_{e_str}_{s_str}_NISAR_GCOV_L_timeseries.tif"
         legacy_gcov_tif = self.dirs["stacks"] / f"{prefix}_{e_str}_{s_str}_NISAR_GCOV.tif"
         canonical_tif = self.dirs["stacks"] / f"{prefix}_NISAR_timeseries.tif"
-        cleanup_mosaics = bool(self.configuration.get("cleanup_cycle_mosaics", False))
+        cleanup_mosaics = bool(self.configuration.get("cleanup_cycle_mosaics", False)) if cleanup is None else bool(cleanup)
         calib = str(self.configuration.get("calibration", "gamma0_db")).lower()
         convert_to_db = bool(self.configuration.get("convert_to_db", True)) and ("linear" not in calib)
 
@@ -657,6 +658,13 @@ class CalculateTrackNISAR:
                         shared_tif.symlink_to(rel_target)
                     except Exception as e:
                         logging.warning(f"Could not create shared NISAR symlink {shared_tif}: {e}")
+
+            if cleanup_mosaics and not self.dirs["mosaic"].exists() and self.dirs["temp"].exists():
+                logging.info(f"Auto-cleanup: removing temporary extraction directory {self.dirs['temp']}...")
+                try:
+                    shutil.rmtree(self.dirs["temp"], ignore_errors=True)
+                except Exception as e:
+                    logging.warning(f"Could not fully remove {self.dirs['temp']}: {e}")
 
         return stacked
 

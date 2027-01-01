@@ -604,6 +604,97 @@ class TestNisarFixes(unittest.TestCase):
         grouped = pipe._group_images(items)
         self.assertEqual(set(grouped.keys()), {"20260629", "20260711"})
 
+    def test_nisar_stage3_cleanup_removes_intermediates_after_verified_stack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            track_dir = Path(tmp) / "PL" / "orbit_29"
+            mosaic_base = track_dir / "nisar_cycle_mosaics"
+            temp_dir = track_dir / "temp_nisar_extracted"
+            leftover = temp_dir / "leftover"
+            leftover.mkdir(parents=True)
+            (leftover / "tmp.txt").write_text("stale", encoding="utf-8")
+
+            drv = gdal.GetDriverByName("GTiff")
+            srs = osr.SpatialReference()
+            srs.ImportFromEPSG(3857)
+            proj = srs.ExportToWkt()
+            gt = (500000.0, 10.0, 0.0, 6800080.0, 0.0, -10.0)
+            for d_str in ("20260629", "20260711"):
+                d_dir = mosaic_base / d_str
+                d_dir.mkdir(parents=True)
+                for fname, val in (
+                    ("HHHH_gamma0.tif", 0.25),
+                    ("HVHV_gamma0.tif", 0.06),
+                    ("RVI_L.tif", 0.77),
+                    ("ratio_HH_HV.tif", 4.16),
+                ):
+                    ds = drv.Create(str(d_dir / fname), 8, 8, 1, gdal.GDT_Float32)
+                    ds.SetGeoTransform(gt)
+                    ds.SetProjection(proj)
+                    ds.GetRasterBand(1).SetNoDataValue(0.0)
+                    ds.GetRasterBand(1).WriteArray(np.full((8, 8), val, dtype=np.float32))
+                    ds.FlushCache()
+                    ds = None
+
+            pipe = nisar_pipeline.CalculateTrackNISAR(
+                list_to_download=[],
+                target_grid={
+                    "extent": (500000.0, 6800000.0, 500080.0, 6800080.0),
+                    "size": (8, 8),
+                    "gt": gt,
+                    "proj": proj,
+                    "epsg": 3857,
+                },
+                track_dir=track_dir,
+                country_code="PL",
+                configuration={"calibration": "gamma0", "convert_to_db": True},
+            )
+            stacked = pipe.stage_3_stack_timeseries(cleanup=True)
+            self.assertIsNotNone(stacked)
+            self.assertTrue(stacked.exists())
+            ds = gdal.Open(str(stacked), gdal.GA_ReadOnly)
+            self.assertEqual(ds.RasterCount, 8)
+            self.assertEqual((ds.RasterXSize, ds.RasterYSize), (8, 8))
+            ds = None
+            canonical = track_dir / "1_input_stacks" / "PL_orbit_29_NISAR_timeseries.tif"
+            self.assertTrue(canonical.is_symlink())
+            self.assertFalse(mosaic_base.exists())
+            self.assertFalse(temp_dir.exists())
+
+    def test_nisar_stack_cleanup_preserves_mosaics_when_verification_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            mosaic_base = tmp_dir / "mosaics"
+            d_dir = mosaic_base / "20260629"
+            d_dir.mkdir(parents=True)
+            drv = gdal.GetDriverByName("GTiff")
+            srs = osr.SpatialReference()
+            srs.ImportFromEPSG(3857)
+            proj = srs.ExportToWkt()
+            gt = (500000.0, 10.0, 0.0, 6800080.0, 0.0, -10.0)
+            for fname, val in (
+                ("HHHH_gamma0.tif", 0.25),
+                ("HVHV_gamma0.tif", 0.06),
+                ("RVI_L.tif", 0.77),
+                ("ratio_HH_HV.tif", 4.16),
+            ):
+                ds = drv.Create(str(d_dir / fname), 8, 8, 1, gdal.GDT_Float32)
+                ds.SetGeoTransform(gt)
+                ds.SetProjection(proj)
+                ds.GetRasterBand(1).SetNoDataValue(0.0)
+                ds.GetRasterBand(1).WriteArray(np.full((8, 8), val, dtype=np.float32))
+                ds.FlushCache()
+                ds = None
+
+            out_tif = tmp_dir / "stack.tif"
+            with mock.patch.object(nisar_mosaic_stack, "_verify_nisar_stack_integrity", return_value=False):
+                nisar_mosaic_stack.stack_nisar_timeseries(
+                    mosaic_base_dir=mosaic_base,
+                    output_stack_tif=out_tif,
+                    build_overviews=False,
+                    cleanup_mosaics=True,
+                )
+            self.assertTrue(mosaic_base.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
