@@ -1191,19 +1191,17 @@ Authorship and credit attribution follow the **FORCE11 Software Citation Princip
 | Contributor | Affiliation | Role & contribution |
 | :--- | :--- | :--- |
 | **Przemysław Slesiński** | Statistics Poland (GUS) | **Lead author & software architect** — conceptualization, methodology, system architecture, full codebase implementation, pan-European verification, and technical documentation. |
-| **Natalia Kotulak** | Statistics Poland (GUS) | **Development support & testing** — operational testing, pipeline feedback, and country-scale processing support. |
-| **Marko Roos** | Statistics Netherlands (CBS) | **Development support & testing** — operational testing, LPIS/BRP feedback, and Netherlands processing support. |
-| **Marek Mróz**, **Magdalena Mleczko** | University of Warmia and Mazury in Olsztyn | **Methodological inspiration** — conceptual credit for multi-temporal SAR summation composites used in OBIA/SLIC segmentation. |
+| **Natalia Kotulak** | Statistics Poland (GUS) | **Operational support & testing** — operational testing, pipeline feedback, and country-scale processing support. |
+| **Marko Roos** | Statistics Netherlands (CBS) | **Operational support & testing** — operational testing, LPIS/BRP integration feedback, and Netherlands processing support. |
+| **Cristina Gabriel**, **Isabel Gonçalves** | Statistics Portugal (INE) | **Validation & statistical analysis** — downstream evaluation and national statistical analysis of crop mapping outputs. |
+| **Nina Hofer**, **Mathias Kästenbauer** | Statistics Austria | **Validation & statistical analysis** — downstream evaluation and national statistical analysis of crop mapping outputs. |
+| **Sam Belton**, **Mohana Logakrishnan** | Central Statistics Office, Ireland | **Validation & statistical analysis** — downstream evaluation and national statistical analysis of crop mapping outputs. |
+| **Ivana I. L. M. Pallister** | Statistics Netherlands (CBS) | **Validation & statistical analysis** — downstream evaluation and national statistical analysis of crop mapping outputs. |
+| **Carla Martins** | Eurostat, European Commission | **Project oversight** — European consortium coordination and governance within AIML4OS Work Package 7. |
 
-### AIML4OS WP7 validation, results analysis, and consortium acknowledgments
+### Methodological acknowledgments
 
-The following partners contributed downstream map validation, national statistical results analysis, and European consortium coordination within the **Eurostat AIML4OS Work Package 7** project:
-
-* **Cristina Gabriel**, **Isabel Gonçalves** — Statistics Portugal (INE)
-* **Nina Hofer**, **Mathias Kästenbauer** — Statistics Austria
-* **Sam Belton**, **Mohana Logakrishnan** — Central Statistics Office, Ireland
-* **Ivana I. L. M. Pallister** — Statistics Netherlands (CBS)
-* **Carla Martins** — Eurostat, European Commission
+We acknowledge **Marek Mróz** and **Magdalena Mleczko** (University of Warmia and Mazury in Olsztyn) for the conceptual inspiration regarding multi-temporal SAR summation composites used in OBIA/SLIC segmentation.
 
 ---
 
