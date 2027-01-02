@@ -5,7 +5,7 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](environment.yml)
 [![Sensors](https://img.shields.io/badge/Sensors-Sentinel--1%20%7C%20Sentinel--2%20%7C%20NISAR-1D4ED8.svg)](#scientific-methodology--foundation-model-architecture)
 [![Unit Tests](https://img.shields.io/badge/Tests-41%20passing-16A34A.svg)](tests/)
-<!-- [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.XXXXXXX.svg)](https://doi.org/10.5281/zenodo.XXXXXXX) -->
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25892562.svg)](https://doi.org/10.5281/zenodo.25892562)
 
 An automated, cloud-optimized object-based image analysis (OBIA) pipeline designed to process **Sentinel-1 C-band SAR**, **Sentinel-2 multispectral optical**, and optional **NISAR L-band SAR (`L2 GCOV`)** time series (with **automatic seamless fallback to `Sentinel-1 + Sentinel-2`** whenever NISAR data is absent) for large-scale, national and regional crop type classification. Developed under the European Statistical System (ESS) **AIML4OS (One Stop Shop for Artificial Intelligence in Official Statistics - Work Package 7)** project funded by Eurostat and the European Commission, this toolbox enables National Statistical Institutes (NSIs), agricultural paying agencies, and IT practitioners to generate standardized, high-accuracy crop type statistics across Europe.
 
@@ -1211,7 +1211,7 @@ Authorship and credit attribution follow the **FORCE11 Software Citation Princip
 ### Software citation
 
 **APA format:**
-> Slesinski, P. (2027). *AIML CropMapper Cloud: Sentinel-1, Sentinel-2 & NISAR OBIA crop type mapping pipeline (v3.0.0)*. [AIML4OS – One Stop Shop for Artificial Intelligence in Official Statistics](https://cros.ec.europa.eu/dashboard/aiml4os), Work Package 7, European Commission / Eurostat. Available at: https://github.com/AIML4OS/WP7-Crop-type-mapping
+> Slesinski, P. (2027). *AIML CropMapper Cloud: Sentinel-1, Sentinel-2 & NISAR OBIA crop type mapping pipeline (v3.0.0)*. [AIML4OS – One Stop Shop for Artificial Intelligence in Official Statistics](https://cros.ec.europa.eu/dashboard/aiml4os), Work Package 7, European Commission / Eurostat. https://doi.org/10.5281/zenodo.25892562
 
 **BibTeX:**
 ```bibtex
@@ -1220,6 +1220,7 @@ Authorship and credit attribution follow the **FORCE11 Software Citation Princip
   title        = {AIML CropMapper Cloud: Sentinel-1, Sentinel-2 & NISAR OBIA crop type mapping pipeline},
   version      = {3.0.0},
   year         = {2027},
+  doi          = {10.5281/zenodo.25892562},
   url          = {https://github.com/AIML4OS/WP7-Crop-type-mapping},
   organization = {AIML4OS – One Stop Shop for Artificial Intelligence in Official Statistics, Eurostat, European Commission}
 }
