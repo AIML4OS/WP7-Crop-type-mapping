@@ -1100,9 +1100,6 @@ AIML_CropMapper_Cloud/
 │   └── parcel_zoom_lpis_vs_slic.png     # Native 10 m LPIS vs SLIC parcel comparison
 ├── examples/                            # Self-contained quickstart demos
 │   └── run_quickstart_demo.py           # Offline 60 s synthetic S1+S2(+NISAR) demo
-├── paper/                               # JOSS software paper manuscript
-│   ├── paper.md                         # Submission-ready manuscript
-│   └── paper.bib                        # Verified BibTeX references
 ├── tests/                               # Automated unit & regression test suite
 ├── environment.yml                      # Conda / Mamba environment definition
 └── README.md                            # Complete technical documentation
