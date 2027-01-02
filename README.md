@@ -1190,7 +1190,7 @@ Authorship and credit attribution follow the **FORCE11 Software Citation Princip
 
 | Contributor | Affiliation | Role & contribution |
 | :--- | :--- | :--- |
-| **Przemysław Ślesiński** | Statistics Poland (GUS) | **Lead author & software architect** — conceptualization, methodology, system architecture, full codebase implementation, pan-European verification, and technical documentation. |
+| **Przemysław Slesiński** | Statistics Poland (GUS) | **Lead author & software architect** — conceptualization, methodology, system architecture, full codebase implementation, pan-European verification, and technical documentation. |
 | **Natalia Kotulak** | Statistics Poland (GUS) | **Development support & testing** — operational testing, pipeline feedback, and country-scale processing support. |
 | **Marko Roos** | Statistics Netherlands (CBS) | **Development support & testing** — operational testing, LPIS/BRP feedback, and Netherlands processing support. |
 | **Marek Mróz**, **Magdalena Mleczko** | University of Warmia and Mazury in Olsztyn | **Methodological inspiration** — conceptual credit for multi-temporal SAR summation composites used in OBIA/SLIC segmentation. |
