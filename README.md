@@ -1,15 +1,49 @@
 # AIML CropMapper Cloud: Sentinel-1, Sentinel-2 & NISAR OBIA crop type mapping pipeline (v3.0)
 
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/badge/Release-v3.0.0-0F766E.svg)](https://github.com/AIML4OS/WP7-Crop-type-mapping/releases)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](environment.yml)
+[![Sensors](https://img.shields.io/badge/Sensors-Sentinel--1%20%7C%20Sentinel--2%20%7C%20NISAR-1D4ED8.svg)](#scientific-methodology--foundation-model-architecture)
+[![Unit Tests](https://img.shields.io/badge/Tests-41%20passing-16A34A.svg)](tests/)
+<!-- [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.XXXXXXX.svg)](https://doi.org/10.5281/zenodo.XXXXXXX) -->
+
 An automated, cloud-optimized object-based image analysis (OBIA) pipeline designed to process **Sentinel-1 C-band SAR**, **Sentinel-2 multispectral optical**, and optional **NISAR L-band SAR (`L2 GCOV`)** time series (with **automatic seamless fallback to `Sentinel-1 + Sentinel-2`** whenever NISAR data is absent) for large-scale, national and regional crop type classification. Developed under the European Statistical System (ESS) **AIML4OS (One Stop Shop for Artificial Intelligence in Official Statistics - Work Package 7)** project funded by Eurostat and the European Commission, this toolbox enables National Statistical Institutes (NSIs), agricultural paying agencies, and IT practitioners to generate standardized, high-accuracy crop type statistics across Europe.
 
 ---
 
+## Pan-European operational validation & visual showcase
+
+![Pan-European 10 m crop type maps](assets/europe_crop_maps_hero.png)
+
+| Country | Season | Segmentation | Orbits | Classes | Validation points | Overall accuracy | Cohen's Kappa | Macro F1 | Weighted F1 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Ireland (`IE`)** | 2025 | LPIS | 2 | 18 | 8 311 | **94.7%** | 0.9255 | 80.6% | 94.0% |
+| **Netherlands (`NL`)** | 2026 | LPIS | 2 | 18 | 6 214 *(leak-free)* | **83.3%** | 0.8224 | **83.8%** | 83.5% |
+| **France (`FR`)** | 2025 | LPIS | 6 | 27 | 16 250 *(leak-free)* | **81.7%** | 0.7704 | 71.8% | 80.2% |
+| **Portugal (`PT`)** | 2025 | LPIS | 2 | 17 | 15 176 | **81.4%** | 0.8020 | 81.5% | 81.4% |
+| **Portugal (`PT`)** | 2025 | SLIC | 2 | 17 | 15 086 | **77.1%** | 0.7563 | 77.2% | 77.1% |
+
+> **Per-crop highlights (F1-score):** Rice `99.1%` and Tomato `96.3%` (`PT`); Grassland `98.0%`, Winter Barley `97.6%`, Maize `97.5%`, and Winter Wheat `96.2%` (`IE`); Asparagus `93.0%` and Maize `91.0%` (`NL`); Maize `90.6%` and Vineyards `87.1%` (`FR`). **Poland (`PL`, 2026, 37 classes, tri-sensor `S1 + S2 + NISAR L-band`)** is currently in production with operational benchmarking against SATMIROL.
+
+![LPIS vs SLIC 10 m parcel zoom in Portugal](assets/parcel_zoom_lpis_vs_slic.png)
+
+### Try it in 60 seconds (offline synthetic demo)
+
+Test the complete multimodal feature extraction, PyTorch MLP + XGBoost training, and two-pass seam-free inference pipeline on CPU with zero credentials or satellite downloads:
+
+```bash
+python examples/run_quickstart_demo.py --offline-presto --with-nisar
+```
+
+---
+
 ## Table of contents
-1. [Quick start guide for IT administrators](#quick-start-guide-for-it-administrators)
-2. [Data inputs: what you provide vs what is automated](#data-inputs-what-you-provide-vs-what-is-automated)
-3. [Plain-language glossary of terms](#plain-language-glossary-of-terms)
-4. [Hardware, storage, and system sizing](#hardware-storage-and-system-sizing)
-5. [Scientific methodology & foundation model architecture](#scientific-methodology--foundation-model-architecture)
+1. [Pan-European operational validation & visual showcase](#pan-european-operational-validation--visual-showcase)
+2. [Quick start guide for IT administrators](#quick-start-guide-for-it-administrators)
+3. [Data inputs: what you provide vs what is automated](#data-inputs-what-you-provide-vs-what-is-automated)
+4. [Plain-language glossary of terms](#plain-language-glossary-of-terms)
+5. [Hardware, storage, and system sizing](#hardware-storage-and-system-sizing)
+6. [Scientific methodology & foundation model architecture](#scientific-methodology--foundation-model-architecture)
    - [Sentinel-1 SAR radar remote sensing physics & polarimetry](#sentinel-1-sar-radar-remote-sensing-physics--polarimetry)
    - [Sentinel-2 multispectral optical remote sensing & vegetation indices](#sentinel-2-multispectral-optical-remote-sensing--vegetation-indices)
    - [NISAR L-band SAR polarimetry & dual-frequency canopy penetration (optional)](#nisar-l-band-sar-polarimetry--dual-frequency-canopy-penetration-optional)
@@ -17,32 +51,32 @@ An automated, cloud-optimized object-based image analysis (OBIA) pipeline design
    - [Object-based image analysis (OBIA) & segmentation deep dive](#object-based-image-analysis-obia--segmentation-deep-dive)
    - [Multimodal feature fusion architecture](#multimodal-feature-fusion-architecture)
    - [Hybrid multi-paradigm machine learning ensemble](#hybrid-multi-paradigm-machine-learning-ensemble)
-6. [Complete toolbox guides and architecture](#complete-toolbox-guides-and-architecture)
+7. [Complete toolbox guides and architecture](#complete-toolbox-guides-and-architecture)
    - [Toolbox 1: Sentinel-1 SAR preprocessor](#toolbox-1-sentinel-1-sar-preprocessor)
    - [Toolbox 2: Sentinel-2 optical preprocessor](#toolbox-2-sentinel-2-optical-preprocessor)
    - [Toolbox 2b: NISAR L-band SAR preprocessor (optional)](#toolbox-2b-nisar-l-band-sar-preprocessor-optional)
    - [Toolbox 3: Multimodal machine learning classifier](#toolbox-3-multimodal-machine-learning-classifier)
    - [Toolbox 4: Nationwide multi-orbit merger](#toolbox-4-nationwide-multi-orbit-merger)
    - [Toolbox 5: Data preparation utilities](#toolbox-5-data-preparation-utilities)
-7. [Prerequisites and environment setup](#prerequisites-and-environment-setup)
+8. [Prerequisites and environment setup](#prerequisites-and-environment-setup)
    - [Windows installation](#windows-installation)
    - [Linux installation](#linux-installation)
-8. [Modular JSON configuration system](#modular-json-configuration-system)
-9. [Ground truth sample specifications (samples.shp)](#ground-truth-sample-specifications-samplesshp)
-10. [Detailed step-by-step execution guide](#detailed-step-by-step-execution-guide-a-to-z-manual)
+9. [Modular JSON configuration system](#modular-json-configuration-system)
+10. [Ground truth sample specifications (samples.shp)](#ground-truth-sample-specifications-samplesshp)
+11. [Detailed step-by-step execution guide](#detailed-step-by-step-execution-guide-a-to-z-manual)
     - [Phase 1: Sentinel-1 SAR preprocessing](#phase-1-sentinel-1-sar-preprocessing-run_s1_preprocessorpy)
     - [Phase 2: Sentinel-2 optical preprocessing](#phase-2-sentinel-2-optical-preprocessing-run_s2_preprocessorpy)
     - [Phase 2b: NISAR L-band SAR preprocessing (optional)](#phase-2b-nisar-l-band-sar-preprocessing-run_nisar_preprocessorpy-optional)
     - [Phase 3: Multimodal crop classification (stages 1 to 8)](#phase-3-multimodal-machine-learning-classifier-run_classifierpy)
     - [Phase 4: Multi-orbit nationwide merge](#phase-4-nationwide-multi-orbit-merge-run_mergepy)
     - [Phase 5: How to visualize and validate maps in QGIS & ArcGIS Pro](#phase-5-how-to-visualize-and-validate-maps-in-qgis--arcgis-pro)
-11. [Cloud-native geospatial engineering & memory architecture](#cloud-native-geospatial-engineering--memory-architecture)
-12. [High-performance vectorized inference architecture](#high-performance-vectorized-inference-architecture)
-13. [Directory and file lineage structure](#directory-and-file-lineage-structure)
-14. [Troubleshooting and FAQ](#troubleshooting-and-faq)
-15. [Third-party software, foundation models, and data licenses](#third-party-software-foundation-models-and-data-licenses)
-16. [Authors, contributor roles, and citation](#authors-contributor-roles-and-citation)
-17. [License](#license)
+12. [Cloud-native geospatial engineering & memory architecture](#cloud-native-geospatial-engineering--memory-architecture)
+13. [High-performance vectorized inference architecture](#high-performance-vectorized-inference-architecture)
+14. [Directory and file lineage structure](#directory-and-file-lineage-structure)
+15. [Troubleshooting and FAQ](#troubleshooting-and-faq)
+16. [Third-party software, foundation models, and data licenses](#third-party-software-foundation-models-and-data-licenses)
+17. [Authors, contributor roles, and citation](#authors-contributor-roles-and-citation)
+18. [License](#license)
 
 ---
 
@@ -1061,6 +1095,14 @@ AIML_CropMapper_Cloud/
 │           │   ├── 3_maps/              # Classified GeoTIFFs & confidence maps
 │           │   └── 4_reports/           # Validation accuracy reports & confusion matrices (.xlsx)
 │           └── _temp_processing/        # Isolated transient buffer (slices, tiles, DOY mosaics)
+├── assets/                              # Showcase figures (hero maps & parcel zoom)
+│   ├── europe_crop_maps_hero.png        # 4-country 10 m crop type map mosaic
+│   └── parcel_zoom_lpis_vs_slic.png     # Native 10 m LPIS vs SLIC parcel comparison
+├── examples/                            # Self-contained quickstart demos
+│   └── run_quickstart_demo.py           # Offline 60 s synthetic S1+S2(+NISAR) demo
+├── paper/                               # JOSS software paper manuscript
+│   ├── paper.md                         # Submission-ready manuscript
+│   └── paper.bib                        # Verified BibTeX references
 ├── tests/                               # Automated unit & regression test suite
 ├── environment.yml                      # Conda / Mamba environment definition
 └── README.md                            # Complete technical documentation

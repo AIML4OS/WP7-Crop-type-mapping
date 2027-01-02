@@ -7,6 +7,7 @@ message: >-
 title: "AIML CropMapper Cloud: Sentinel-1, Sentinel-2 & NISAR OBIA Crop Type Mapping Pipeline"
 version: "3.0.0"
 date-released: "2027-01-02"
+# doi: "10.5281/zenodo.XXXXXXX"  # Uncomment after enabling Zenodo GitHub integration & minting release DOI
 license: "Apache-2.0"
 repository-code: "https://github.com/AIML4OS/WP7-Crop-type-mapping"
 url: "https://github.com/AIML4OS/WP7-Crop-type-mapping"
@@ -32,6 +33,7 @@ authors:
     alias: "przemek"
     email: "p.slesinski@stat.gov.pl"
     affiliation: "Statistics Poland"
+    # orcid: "https://orcid.org/0000-0000-0000-0000"  # Add your ORCID iD to link citations to your profile
 
 keywords:
   - "Sentinel-1"
