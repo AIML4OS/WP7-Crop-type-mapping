@@ -41,7 +41,7 @@ An automated, cloud-optimized object-based image analysis (OBIA) pipeline design
 13. [Directory and file lineage structure](#directory-and-file-lineage-structure)
 14. [Troubleshooting and FAQ](#troubleshooting-and-faq)
 15. [Third-party software, foundation models, and data licenses](#third-party-software-foundation-models-and-data-licenses)
-16. [Authors and citation](#authors-and-citation)
+16. [Authors, contributor roles, and citation](#authors-contributor-roles-and-citation)
 17. [License](#license)
 
 ---
@@ -65,12 +65,12 @@ If you are an IT administrator or data engineer running this pipeline for the fi
    - Enter your CDSE username (email) and password into both files.
 3. **Place your ground truth samples**:
    - Put your training points in `auxiliary_files/shapefiles_samples/{COUNTRY}/samples.shp` (with attribute `crop_id`).
-4. **Run the preprocessors**:
-   - Preprocess Sentinel-1 SAR: `python 1_Sentinel-1_preprocessor/run_s1_preprocessor.py --track NL/orbit_88 --source cdse -s 2024-10-15 -e 2025-09-15 --stage A`
-   - Preprocess Sentinel-2 optical: `python 1a_Sentinel-2_preprocessor/run_s2_preprocessor.py --track NL/orbit_88 --source cdse -s 2024-10-15 -e 2025-09-15 --stage A`
-   - *(Optional)* Preprocess NISAR L-band SAR: `python 1b_NISAR_preprocessor/run_nisar_preprocessor.py --track NL/orbit_88 --source auto -s 2024-10-15 -e 2025-09-15 --stage A`
-5. **Run the multimodal classifier**:
-   - `python 2_classifier/run_classifier.py --track NL/orbit_88 --classifier mlpxgb_presto --seg_mode slic --stage A`
+4. **Run the preprocessors** (from each respective toolbox directory):
+   - From `1_Sentinel-1_preprocessor/`: `python run_s1_preprocessor.py --track NL/orbit_110 --source cdse -s 2024-10-15 -e 2025-09-15 --stage A`
+   - From `1a_Sentinel-2_preprocessor/`: `python run_s2_preprocessor.py --track NL/orbit_110 --source cdse -s 2024-10-15 -e 2025-09-15 --stage A`
+   - *(Optional)* From `1b_NISAR_preprocessor/`: `python run_nisar_preprocessor.py --track NL/orbit_110 --source auto -s 2024-10-15 -e 2025-09-15 --stage A`
+5. **Run the multimodal classifier** (from `2_classifier/`):
+   - `python run_classifier.py --track NL/orbit_110 --classifier mlpxgb_presto --seg_mode slic --stage A`
    *(Tip: Running `python run_classifier.py`, `python run_s1_preprocessor.py`, `python run_s2_preprocessor.py`, or `python run_nisar_preprocessor.py` without arguments launches the interactive setup wizard!)*
 
 ---
@@ -80,9 +80,9 @@ If you are an IT administrator or data engineer running this pipeline for the fi
 | Data type | Source / responsibility | Description |
 | :--- | :--- | :--- |
 | **Sentinel-1 SAR imagery** | **Automated** (CDSE API / CreoDIAS) | Calibrated Sigma0 radar backscatter full time series (VH, VV). |
-| **Sentinel-2 optical imagery** | **Automated** (CDSE API / CreoDIAS) | Multispectral surface reflectances (`B02`–`B12`) and NDVI across 14 regional DOYs. |
-| **NISAR L-band SAR imagery** *(optional)* | **Automated** (NASA ASF DAAC / Local HDF5) | L-band (`24 cm`) `L2 GCOV` polarimetric backscatter (`HHHH`, `HVHV`, `RVI_L`, `ratio_HH_HV`). Automatic fallback to `S1 + S2` when absent. |
-| **Digital Elevation Model (DEM)** | **Automated** (Copernicus 30 m GLO-30) | Automatically fetched from AWS Open Data by the Pure Python SAR engine (or by ESA SNAP when `--engine snap` is used). |
+| **Sentinel-2 optical imagery** | **Automated** (CDSE API / CreoDIAS) | Multispectral surface reflectances (`B02`–`B12`) and NDVI across 14 regional DOYs (16 DOYs for transitional France). |
+| **NISAR L-band SAR imagery** *(optional)* | **Automated** (CreoDIAS `/eodata/NISAR` + NASA ASF DAAC fallback / local HDF5) | L-band (`24 cm`) `L2 GCOV` polarimetric backscatter (`HHHH`, `HVHV`, `RVI_L`, linear `ratio_HH_HV`). Automatic fallback to `S1 + S2` when absent. |
+| **Digital Elevation Model (DEM)** | **Automated** (Copernicus 30 m GLO-30 + embedded `EGM2008` geoid LUT) | Automatically fetched from AWS Open Data by the Pure Python SAR engine with embedded `EGM2008` geoid undulation lookup (or by ESA SNAP when `--engine snap` is used). |
 | **NUTS administrative boundaries**| **Automated** (`tools/1_download_nuts_boundaries.py`) | Downloaded directly from Eurostat GISCO web service (with automatic on-the-fly fallback for any EU-27 country). |
 | **Presto foundation model weights**| **Automated** (GitHub / Hugging Face) | Downloaded automatically during first execution. |
 | **CDSE credentials** | **User-provided** (Required for CDSE) | Free email and password entered in `config_s1.json` / `config_s2.json`. |
@@ -114,7 +114,7 @@ If you are an IT administrator or data engineer running this pipeline for the fi
 | **Processor (CPU)** | 8 physical cores (e.g. Intel i7 / AMD Ryzen 7) | 16 to 32 cores (e.g. AMD Ryzen 9 / Threadripper / EPYC, Intel Xeon) |
 | **System memory (RAM)** | 32 GB RAM | 64 GB to 128 GB RAM (especially for multi-orbit national merges) |
 | **Graphics card (GPU)** | Not strictly required (runs on CPU) | NVIDIA GPU with 8 GB+ VRAM (accelerates PyTorch MLP, Presto, and SAM) |
-| **Disk storage** | 500 GB free space | 1 TB to 2 TB NVMe SSD (fast I/O is critical for multi-band BigTIFF processing) |
+| **Disk storage** | 500 GB free space | 1–2 TB NVMe SSD (single orbit / small countries); 6–10 TB NVMe/SSD for large multi-orbit countries (e.g., `PL`, `FR`, `DE`) running `S1 + S2 + NISAR` (use `--cleanup` to reclaim temporary mosaics) |
 | **Operating System** | Windows 10/11 (64-bit) or Linux (Ubuntu 22.04+) | Windows 11 Pro 64-bit or Ubuntu Linux 22.04 / 24.04 LTS |
 
 ---
@@ -173,15 +173,18 @@ Captures Bottom-Of-Atmosphere (BOA) surface reflectances across 9 spectral bands
 * **Normalized Difference Water Index (NDWI / NDII)**:
   `NDWI = (B8A - B11) / (B8A + B11)`
 
-#### 3. Standardized 14-DOY agricultural nodes & regional phenological profiles
-Temporal observations are interpolated into 14 standardized agricultural reference dates (Day of Year) tailored to specific European bioclimatic zones:
+#### 3. Standardized regional DOY agricultural nodes & phenological profiles
+Temporal observations are interpolated into standardized agricultural reference dates (Day of Year) tailored to specific European bioclimatic zones (14 DOYs for Mediterranean, Continental, and Northern Europe; 16 DOYs for transitional France):
 * **Mediterranean profile (`PT`, `ES`, `IT`, `EL`, `GR`, `CY`, `MT`, `HR`, `ME`, `MK`, `AL`, `TR`)**:
   DOYs: `[45, 65, 85, 105, 120, 135, 150, 165, 180, 200, 220, 240, 260, 280]`
   Captures early February green-up (DOY 45 ~ Feb 14), early cereal heading, summer drought senescence, and autumn emergence.
-* **Continental & Central European profile (`PL`, `NL`, `DE`, `FR`, `BE`, `LU`, `AT`, `CZ`, `SK`, `HU`, `RO`, `BG`, `SI`, `IE`, `DK`, `CH`, `UK`)**:
+* **Transitional France profile (`FR`, 16 DOYs)**:
+  DOYs: `[55, 70, 85, 105, 119, 132, 146, 161, 175, 189, 203, 217, 231, 252, 273, 287]`
+  Bridges early Mediterranean/Atlantic green-up in southern France with continental harvest windows in northern France.
+* **Continental & Central European profile (`PL`, `NL`, `DE`, `BE`, `LU`, `AT`, `CZ`, `SK`, `HU`, `RO`, `BG`, `SI`, `IE`, `DK`, `CH`, `UK`)**:
   DOYs: `[80, 105, 119, 132, 146, 161, 175, 189, 203, 217, 231, 252, 273, 287]`
   Optimized for spring green-up (DOY 80 ~ March 21), peak summer vegetative growth, and autumn harvest.
-* **Northern European profile (`SE`, `FI`, `EE`, `LT`, `LV`, `NO`)**:
+* **Northern European profile (`SE`, `FI`, `EE`, `LT`, `LV`, `NO`, `IS`)**:
   DOYs: `[105, 120, 135, 150, 165, 180, 195, 210, 225, 240, 255, 270, 285, 300]`
   Calibrated for delayed boreal snowmelt and late autumn harvest windows.
 * **Continuous cross-year chronological axis**: For winter-sown crop seasons spanning two calendar years (e.g., October $Y-1$ to September $Y$), observations are mapped onto a continuous chronological axis (`rel_doy` relative to the harvest year) so autumn emergence dates interpolate seamlessly into spring green-up without calendar wrap-around artifacts.
@@ -189,10 +192,11 @@ Temporal observations are interpolated into 14 standardized agricultural referen
 #### 4. Interval-weighted Whittaker penalized least-squares smoother (`--enable_whittaker`)
 To suppress residual cloud artifacts, shadow dips, and atmospheric fluctuations across the reconstructed sequence, the pipeline incorporates a vectorized Whittaker smoother (`lambda = 15.0`) using **$\Delta\text{DOY}$-weighted 2nd-order divided differences**. Accounting for exact time intervals (`13` to `25` days) between regional DOY nodes balances observation fidelity with true second-derivative curvature smoothness, yielding physically realistic phenological trajectories.
 
-#### 5. High-throughput ZSTD compression & temporal stack naming
-* **Zstandard (ZSTD level 3, predictor 2)**: Optical BigTIFF cubes utilize high-speed ZSTD compression, yielding 35% to 45% reduction in storage footprint with significantly faster multi-threaded decompression rates than legacy DEFLATE.
-* **Temporal acquisition signature**: Mosaicked BigTIFF stacks feature explicit temporal range indicators matching the Sentinel-1 SAR convention:
-  `{COUNTRY}_{END_DATE}_{START_DATE}_S2_timeseries.tif` (e.g. `PT_20251007_20241015_S2_timeseries.tif`) with an instant hardlink alias to `{COUNTRY}_S2_timeseries.tif`.
+#### 5. High-throughput ZSTD compression, baseline harmonization & temporal stack naming
+* **Zstandard (`UInt16`, ZSTD level 3, predictor 2)**: Optical BigTIFF cubes store harmonized reflectance values as `UInt16` with high-speed ZSTD compression, yielding 35% to 45% reduction in storage footprint with significantly faster multi-threaded decompression rates than legacy DEFLATE.
+* **Processing baseline harmonization (`BOA_OFFSET_CORRECTED=1`)**: Automatically harmonizes Sentinel-2 Processing Baseline `04.00+` (`-1000` DN BOA offset) to pre-`04.00` reflectance scaling and records `BOA_OFFSET_CORRECTED=1` in the stack GeoTIFF metadata.
+* **Per-orbit temporal acquisition signature**: Mosaicked BigTIFF stacks are written directly to each orbit's shared input folder with explicit temporal range indicators matching the Sentinel-1 SAR convention:
+  `workingDirs/{COUNTRY}/orbit_{ORBIT}/1_input_stacks/{COUNTRY}_orbit_{ORBIT}_{END_DATE}_{START_DATE}_S2_timeseries.tif` (with an instant alias to `{COUNTRY}_orbit_{ORBIT}_S2_timeseries.tif`).
 
 ---
 
@@ -200,8 +204,9 @@ To suppress residual cloud artifacts, shadow dips, and atmospheric fluctuations 
 
 While Sentinel-1 operates at C-band (wavelength ~5.55 cm, interacting primarily with upper leaf layers and small cereal stems), the **NASA-ISRO Synthetic Aperture Radar (NISAR)** operates at **L-band (1.257 GHz, wavelength ~24 cm)**:
 * **Deep canopy & woody structure penetration**: Long 24 cm L-band microwaves penetrate deep through dense agricultural canopies (maize, rapeseed, potatoes, sugar beet) and woody perennial crops (vineyards, olive groves, fruit/nut orchards) where C-band backscatter saturates early in the season.
-* **Level-2 GCOV polarimetric channels**: Extracts radiometrically terrain-corrected (`Gamma0`) co-polarized (`HHHH_gamma0`) and cross-polarized (`HVHV_gamma0`) power terms in decibels, along with the L-band Radar Vegetation Index (`RVI_L = 4 * HV / (HH + HV)`) and cross-ratio (`HH / HV` in dB).
-* **Swath artifact suppression & 12-day cycle mosaicking**: Applies cross-track invalid margin erosion, Euclidean Distance Transform (EDT) internal pinhole imputation, 2D adaptive monotonic range-edge de-tapering, and C1-continuous distance-squared feathering onto the exact `EPSG:3857` (`10.0 m`) reference grid of Sentinel-1 and Sentinel-2.
+* **Level-2 GCOV polarimetric channels**: Extracts radiometrically terrain-corrected (`Gamma0`) co-polarized (`HHHH_gamma0`) and cross-polarized (`HVHV_gamma0`) power terms in decibels, along with the L-band Radar Vegetation Index (`RVI_L = 4 * HV / (HH + HV)`) and linear power ratio (`ratio_HH_HV = HH / HV`, clipped to `[0.0, 50.0]`).
+* **Hybrid `/eodata/NISAR` + NASA ASF DAAC ingestion (`--source auto`)**: Performs date-scoped direct reads from CreoDIAS `/eodata/NISAR` using `*_LATLON.kml` footprints (`locking=False`) with automatic per-granule fallback to NASA ASF DAAC on missing dates or transient `s3fs` `Errno 5` I/O errors. Supports `--exclude_winter` (Dec 1 – Feb 14) and GDAL-verified `--cleanup` / `--no_cleanup` removal of temporary cycle mosaics.
+* **Swath artifact suppression & gap-free 12-day cycle mosaicking**: Applies `±(cycle_days - 1)` cycle-boundary search padding (preventing partial-swath wedges), enforces a `98.5%` minimum AOI coverage gate per cycle, and runs cross-track invalid margin erosion, Euclidean Distance Transform (EDT) internal pinhole imputation, 2D adaptive monotonic range-edge de-tapering, and C1-continuous distance-squared feathering onto the exact `EPSG:3857` (`10.0 m`) reference grid of Sentinel-1 and Sentinel-2.
 * **Automatic fallback**: When a `*_NISAR_GCOV_L_timeseries.tif` stack is present in `1_input_stacks/` (or `workingDirs/{COUNTRY}/NISAR/`), the classifier automatically activates **tri-sensor `Sentinel-1 + Sentinel-2 + NISAR` fusion** (`2 * T_nisar` per-cycle `RVI_L`/`CR_L` features + `19` L-band temporal, polarimetric & dual-frequency L-vs-C-band penetration metrics + `128d` L-band Presto token embedding). When NISAR data is absent, the classifier **transparently falls back to `Sentinel-1 + Sentinel-2`** with zero configuration changes.
 
 ---
@@ -210,6 +215,8 @@ While Sentinel-1 operates at C-band (wavelength ~5.55 cm, interacting primarily 
 
 **Presto** is a global geospatial transformer foundation model pre-trained on multi-sensor Earth observation time series:
 * **Multi-sensor joint tokenization preserving full S1 radar time series**: Simultaneously projects the **full native ~6-day Sentinel-1 SAR time series (`VV`, `VH`)** and Sentinel-2 optical reflectances (`B02`–`B12`) + dynamic `NDVI` into a unified high-dimensional latent space. Sentinel-1 keeps 100% of its native acquisition dates (`T_s1`), while the 14 cloud-free Sentinel-2 DOY composites are chronologically aligned (`parse_chronological_doys`) and linearly interpolated along the exact acquisition DOY axis onto the full S1 timeline so radar and optical tokens are temporally synchronized without losing any radar acquisitions.
+* **Chronological monthly aggregation (`_aggregate_monthly_for_presto`)**: For dense time series exceeding 14 steps (such as 46+ 6-day Sentinel-1 acquisitions), observations are aggregated chronologically into monthly bins prior to transformer encoding. This prevents self-attention dilution in Presto while preserving 100% of native acquisition dates inside the Tier 1 statistical features.
+* **Heterogeneous-mask batch grouping (`_encode_safe`)**: Automatically groups parcels with differing valid/masked token counts (common along slanted orbit swath edges) into homogeneous sub-batches before calling Presto `mask_tokens`, with a zero-overhead fast path for homogeneous batches.
 * **Sinusoidal spatio-temporal embeddings & dynamic sequence length**: Encodes continuous geographic coordinates (latitude, longitude) and seasonal acquisition months, conditioning model attention on geographic and bioclimatic context, while dynamically expanding sinusoidal positional tables (`_ensure_sequence_length`) for dense radar stacks exceeding $T > 72$ steps.
 * **384-dimensional (or 512-dimensional with NISAR) latent representation extraction**: Outputs three **128-dimensional multi-temporal token embeddings** (**384 dimensions total** in `S1 + S2` mode: `E_Presto_Joint`, `E_Presto_S1`, `E_Presto_S2`; **512 dimensions total** in `S1 + S2 + NISAR` mode by appending `E_Presto_NISAR`).
 
@@ -310,7 +317,7 @@ Before performing segmentation, Stage 2 generates a dedicated 1-channel high-SNR
                                                    |
                                                    v
 +----------------------------------------------------------------------------------------------------+
-|  [Soft-Voting Probability Blend]: P_final = 0.65 * P_MLP + 0.35 * P_XGB                            |
+|  [Auto-Calibrated Fusion (--mlp_weight auto)]: P_final = w * P_MLP(T_MLP) + (1-w) * P_XGB(T_XGB)  |
 |  [Bayesian Prior Calibration]: P_calibrated adjusted by physical field size and training bias     |
 +----------------------------------------------------------------------------------------------------+
 ```
@@ -326,7 +333,7 @@ Before performing segmentation, Stage 2 generates a dedicated 1-channel high-SNR
 * **Intra-object texture variance & dispersion (field-level CV & Std)**:
   Captures internal parcel spatial heterogeneity: scale-invariant SAR Coefficient of Variation (`CV`) and optical intra-parcel standard deviation (`s2_intra_std`, `ndvi_intra_std`). Distinguishes dense uniform field canopies (wheat, barley) from wide-row crops (maize, sugar beets) and structured woody vegetation (vineyards, orchards, olive groves).
 * **Sentinel-2 multi-spectral trajectories & Red-Edge indices**: Standardized 14-DOY reflectances across 9 spectral bands (14 x 9 = 126 features) plus biophysical time-series vegetation indices (`NDVI = (B8A - B04)/(B8A + B04)`, `NDRE1 = (B06 - B05)/(B06 + B05)`, `NDRE2 = (B07 - B05)/(B07 + B05)`, `NDWI = (B8A - B11)/(B8A + B11)`) tracking chlorophyll absorption, red-edge shift across `B05`/`B06`/`B07`, and canopy moisture.
-* **Optional NISAR L-band SAR polarimetric, temporal & dual-frequency L/C-band features (when NISAR is available)**: Extracts per-cycle `RVI_L` and `CR_L` (`2 * T_nisar` features) plus `19` summary and dual-frequency metrics: temporal max, min, amplitude, and mean for `RVI_L` (`4 * HV / (HH + HV)`) and `CR_L` (`HV - HH` in dB), seasonal spring-to-summer L-band dynamics (`nisar_delta_hv_spring_summer`, `nisar_delta_hh_spring_summer`, `nisar_hv_temporal_amp`), intra-parcel texture dispersion (`nisar_hh_intra_std_mean`, `nisar_hv_intra_std_mean`), and **7 dual-frequency L-vs-C-band canopy penetration metrics** (`dual_freq_hv_vh_diff_mean`, `dual_freq_hh_vv_diff_mean`, `dual_freq_rvi_l_minus_c`, `dual_freq_hv_vh_diff_p90`, `dual_freq_hh_vv_diff_p90`, `dual_freq_rvi_l_minus_c_p90`, `dual_freq_hv_vh_dyn_diff`). Automatically skipped when NISAR is absent.
+* **Optional NISAR L-band SAR polarimetric, temporal & dual-frequency L/C-band features (when NISAR is available)**: While the GeoTIFF stack stores `ratio_HH_HV` as the linear power ratio `HH / HV` (`[0.0, 50.0]`), the classifier computes per-cycle `RVI_L` and decibel cross-ratio `CR_L` (`HV - HH` in dB; `2 * T_nisar` features) plus `19` summary and dual-frequency metrics: temporal max, min, amplitude, and mean for `RVI_L` (`4 * HV / (HH + HV)`) and `CR_L` (`HV - HH` in dB), seasonal spring-to-summer L-band dynamics (`nisar_delta_hv_spring_summer`, `nisar_delta_hh_spring_summer`, `nisar_hv_temporal_amp`), intra-parcel texture dispersion (`nisar_hh_intra_std_mean`, `nisar_hv_intra_std_mean`), and **7 dual-frequency L-vs-C-band canopy penetration metrics** (`dual_freq_hv_vh_diff_mean`, `dual_freq_hh_vv_diff_mean`, `dual_freq_rvi_l_minus_c`, `dual_freq_hv_vh_diff_p90`, `dual_freq_hh_vv_diff_p90`, `dual_freq_rvi_l_minus_c_p90`, `dual_freq_hv_vh_dyn_diff`). Automatically skipped when NISAR is absent.
 
 #### 2. Tier 2: NASA Harvest Presto foundation embeddings (384D for S1+S2 / 512D with NISAR)
 NASA Harvest Presto encodes multi-temporal sequences using self-attention transformer blocks, mapping seasonal dynamics into 128-dimensional latent vectors:
@@ -358,10 +365,10 @@ Combining Deep Neural Networks (PyTorch MLP) with Gradient Boosted Decision Tree
 #### 2. XGBoost GBDT engine
 * Trained on 350 trees (`n_estimators=350`) with histogram-based split binning (`tree_method='hist'`), maximum depth `max_depth=7`, learning rate `0.08`, sample subsampling `subsample=0.85`, column feature subsampling `colsample_bytree=0.85`, and **class-balanced sample weights (`sample_weight=w_c[y]`)** matching the PyTorch Deep MLP so that dynamic Bayesian prior calibration is mathematically consistent across both ensemble branches.
 
-#### 3. Soft-voting probability blend
-Combines posterior probability distributions from both models:
-`P_final = 0.65 * P_MLP + 0.35 * P_XGB`
-Where 65% weight is assigned to the deep MLP and 35% weight to XGBoost.
+#### 3. Auto-calibrated probability fusion (`--mlp_weight auto`)
+Before ensemble training, the pipeline performs per-class **5-MAD multivariate outlier pruning** (capped at 5% removed samples per class) and applies `SimpleImputer` prior to `RobustScaler`. Posterior probability distributions from both branches are then combined via **auto-calibrated temperature-scaled probability fusion** (default `--mlp_weight auto`):
+`P_final = w * P_MLP(T_MLP) + (1 - w) * P_XGB(T_XGB)`
+The blend weight `w` and branch calibration temperatures `(T_MLP, T_XGB)` are automatically optimized on an internal stratified validation split (or can be overridden with a fixed float `--mlp_weight`).
 
 #### 4. Dynamic geographic Bayesian prior calibration
 Supervised models trained with weighted loss functions can introduce bias toward rare classes during spatial inference, while models trained on raw unweighted samples can overpredict dominant classes. The classifier implements a fully automated, dynamic two-stage Bayesian calibration:
@@ -413,12 +420,13 @@ Located in `1_Sentinel-1_preprocessor/`, this toolbox transforms raw Copernicus 
 
 * **Master runner script**: `run_s1_preprocessor.py`
 * **Internal modules (`modules/`)**:
-  * `s1_python_processor.py`: Standalone Pure Python Sentinel-1 SAR calibration, 2D thermal & border noise removal, Range-Doppler terrain correction (Copernicus 30 m Global DEM), multi-temporal Quegan speckle filter, and BigTIFF stacker.
-  * `s1_calibration_cog.py`: High-speed ingestion and calibration from local CreoDIAS Cloud-Optimized GeoTIFF (`.SAFE-COG`) repository.
-  * `s1_calibration_creodias.py`: Fast ingestion and calibration from local CreoDIAS `.SAFE` archives (`/eodata/Sentinel-1/SAR/IW_GRDH_1S`).
+  * `s1_python_processor.py`: Standalone Pure Python Sentinel-1 SAR calibration, 2D thermal & border noise removal, Range-Doppler terrain correction (Copernicus 30 m Global DEM + EGM2008 geoid undulation), multi-temporal Quegan speckle filter, and BigTIFF stacker.
+  * `geoid_egm2008.py`: Embedded `EGM2008` geoid undulation lookup table (LUT) for accurate ellipsoidal-to-orthometric height conversion in the Pure Python SAR engine.
+  * `s1_calibration_cog.py`: High-speed ingestion and calibration from local CreoDIAS Cloud-Optimized GeoTIFF (`.SAFE-COG`) repository with `s3fs` `Errno 5` retries and sibling `IW_GRDH_1S` ↔ `IW_GRDH_1S-COG` fallback.
+  * `s1_calibration_creodias.py`: Fast ingestion and calibration from local CreoDIAS `.SAFE` archives (`/eodata/Sentinel-1/SAR/IW_GRDH_1S`) with incomplete-date assembly guards and retry fallback.
   * `s1_calibration_cdse.py`: Automated scene discovery, download, and calibration from the Copernicus CDSE OData API.
   * `s1_coregistration.py`: Multi-temporal coregistration (Pure Python grid alignment & ESA SNAP `CreateStack`).
-  * `s1_stack_clip.py`: Multi-temporal Quegan despeckling, Range-Doppler terrain correction using Copernicus 30 m DEM, GDAL BigTIFF stacking, and GISCO NUTS2 regional boundary clipping in `EPSG:3857`.
+  * `s1_stack_clip.py`: Multi-temporal Quegan despeckling, Range-Doppler terrain correction using Copernicus 30 m DEM, GDAL BigTIFF stacking, optional `--cleanup`, and GISCO NUTS2 regional boundary clipping in `EPSG:3857`.
 
 ---
 
@@ -438,13 +446,13 @@ Located in `1a_Sentinel-2_preprocessor/`, this toolbox creates cloud-free, regul
                      v
     +----------------------------------+
     |  Stage 2: Synthetic DOY          |  --> Multi-temporal linear interpolation + Whittaker smoothing
-    |  time-series & Whittaker smooth  |      across 14 standardized DOYs (dynamic 10m/20m SCL resampling)
+    |  time-series & Whittaker smooth  |      across 14-16 regional DOYs (16 for FR; 10m/20m SCL)
     +----------------+-----------------+
                      |
                      v
     +----------------------------------+
     |  Stage 3: Per-orbit stacking     |  --> Sub-pixel warping to Sentinel-1 raster bounding box,
-    |  & 126-band BigTIFF generation   |      126-band ZSTD BigTIFF creation, and 6 pyramid overviews
+    |  & ZSTD UInt16 BigTIFF creation  |      BOA_OFFSET_CORRECTED=1, 126/144-band ZSTD BigTIFF + .ovr
     +----------------------------------+
 ```
 
@@ -452,8 +460,8 @@ Located in `1a_Sentinel-2_preprocessor/`, this toolbox creates cloud-free, regul
 * **Internal modules (`modules/`)**:
   * `s2_download_cdse.py`: Automated search, download, native 10 m (`R10m` for `B02–B04`) & 20 m (`R20m` for `B05–B12`) band extraction, and SCL cloud masking from CDSE API directly to `workingDirs/{COUNTRY}/S2/`.
   * `s2_extract_creodias.py`: Direct multi-resolution (10 m + 20 m) extraction from local CreoDIAS archives (`/eodata/Sentinel-2/MSI/L2A`).
-  * `s2_time_series.py`: Pure Python multi-temporal interpolation and vectorized Whittaker smoothing (`--enable_whittaker`) across 14 standardized agricultural DOYs per country tile, with dynamic per-band resolution matching and bounded LRU caching for `SCL` masks.
-  * `s2_mosaic_stack.py`: Dynamic discovery of shared country tiles, sub-pixel grid alignment to Sentinel-1 SAR raster, 126-band ZSTD BigTIFF creation, and pyramid overview generation.
+  * `s2_time_series.py`: Pure Python multi-temporal interpolation and vectorized Whittaker smoothing (`--enable_whittaker`) across 14–16 standardized agricultural DOYs (16 for transitional France) per country tile, with dynamic per-band resolution matching and bounded LRU caching for `SCL` masks.
+  * `s2_mosaic_stack.py`: Dynamic discovery of shared country tiles, sub-pixel grid alignment to Sentinel-1 SAR raster, automatic `PB 04.00+` BOA offset harmonization (`BOA_OFFSET_CORRECTED=1`), `UInt16` ZSTD BigTIFF creation, and pyramid overview generation.
   * `s2_pipeline.py`: Object-oriented pipeline orchestrator.
 
 ---
@@ -463,35 +471,37 @@ Located in `1a_Sentinel-2_preprocessor/`, this toolbox creates cloud-free, regul
 Located in `1b_NISAR_preprocessor/`, this optional toolbox processes **NASA-ISRO Synthetic Aperture Radar (NISAR) Level-2 Geocoded Polarimetric Covariance (`L2 GCOV`, 24 cm L-band)** HDF5 granules into multi-temporal, radiometrically harmonized BigTIFF cubes (`EPSG:3857`, `10.0 m`) co-registered pixel-for-pixel with `Sentinel-1` and `Sentinel-2`. When `*_NISAR_GCOV_L_timeseries.tif` is present in `1_input_stacks/`, the classifier automatically activates **tri-sensor `S1 + S2 + NISAR` fusion**; when absent, the classifier **automatically falls back to `Sentinel-1 + Sentinel-2`**.
 
 ```
-[NASA ASF DAAC API (--source asf) / Local NISAR HDF5 Archive (--source local)]
+[CreoDIAS /eodata/NISAR + ASF fallback (--source auto) | ASF (--source asf) | Local (--source local)]
                                            |
                                            v
      +--------------------------------------------------------------------------+
      |  Stage 1: Granule discovery, HDF5 extraction & radiometric calibration   |
-     |  - Extracts HHHH_gamma0, HVHV_gamma0, RVI_L, and ratio_HH_HV [dB]        |
-     |  - Cross-track border erosion, pinhole EDT fill & 2D range de-tapering   |
+     |  - Date-scoped /eodata/NISAR + *_LATLON.kml + per-granule ASF fallback   |
+     |  - Extracts HHHH_gamma0, HVHV_gamma0, RVI_L, ratio_HH_HV (linear HH/HV)  |
+     |  - ±(cycle_days-1) padding, --exclude_winter, EDT fill & range de-taper  |
      +-------------------------------------+------------------------------------+
                                            |
                                            v
      +--------------------------------------------------------------------------+
      |  Stage 2: 12-day cycle mosaicking & EPSG:3857 (10.0 m) alignment         |
-     |  - Along-track slit healing, cross-seam harmonization & C1 feathering    |
+     |  - 98.5% min AOI coverage gate, slit healing & C1 feathering             |
      |  - Exact sub-pixel alignment to the Sentinel-1 / Sentinel-2 master grid  |
      +-------------------------------------+------------------------------------+
                                            |
                                            v
      +--------------------------------------------------------------------------+
-     |  Stage 3: Multi-temporal L-band BigTIFF stacking & pyramid overviews     |
+     |  Stage 3: Multi-temporal L-band BigTIFF stacking & verified cleanup      |
      |  - Outputs {COUNTRY}_orbit_{ORBIT}_{DATES}_NISAR_GCOV_L_timeseries.tif   |
+     |  - GDAL-verified --cleanup / --no_cleanup of temporary cycle mosaics     |
      +--------------------------------------------------------------------------+
 ```
 
 * **Master runner script**: `run_nisar_preprocessor.py`
 * **Internal modules (`modules/`)**:
-  * `nisar_asf_search.py`: S1/S2 reference grid resolution, Eurostat NUTS country geometry loading, local `/eodata/NISAR` scanner, and NASA ASF DAAC search (`asf_search` or built-in REST GeoJSON fallback).
+  * `nisar_asf_search.py`: S1/S2 reference grid resolution, Eurostat NUTS country geometry loading, date-scoped local `/eodata/NISAR` scanner (`*_LATLON.kml` footprints, `locking=False`), `±(cycle_days - 1)` cycle-boundary padding, `--exclude_winter` filtering, and NASA ASF DAAC search (`asf_search` or built-in REST GeoJSON fallback).
   * `nisar_extract_gcov.py`: HDF5 `L2 GCOV` extraction (`h5py` or native GDAL HDF5 driver fallback), cross-track border erosion, internal pinhole EDT imputation, and 2D adaptive monotonic range-edge de-tapering.
-  * `nisar_mosaic_stack.py`: Along-track slit healing, cross-seam radiometric harmonization, C1 distance-squared feathering, `EPSG:3857` (`10.0 m`) warping, and multi-temporal BigTIFF stacking (`stack_nisar_timeseries`).
-  * `nisar_pipeline.py`: 3-stage pipeline coordinator (`CalculateTrackNISAR`) with 12-day orbital cycle grouping.
+  * `nisar_mosaic_stack.py`: Along-track slit healing, cross-seam radiometric harmonization, C1 distance-squared feathering, `98.5%` minimum AOI coverage gate, `EPSG:3857` (`10.0 m`) warping, multi-temporal BigTIFF stacking (`stack_nisar_timeseries`), and GDAL-verified stack integrity checking for `--cleanup`.
+  * `nisar_pipeline.py`: 3-stage pipeline coordinator (`CalculateTrackNISAR`) with 12-day orbital cycle grouping, per-granule ASF fallback on `s3fs` `Errno 5` errors, and `--cleanup` / `--no_cleanup` support.
 
 ---
 
@@ -507,8 +517,8 @@ Located in `2_classifier/`, this toolbox implements object-based image analysis 
 |  [2] Segmentation       --> Object delineation: SLIC superpixels / Meta AI SAM / LPIS parcels      |
 |  [3] Sample Partition   --> Parcel-grouped stratified split: 70% Learn / 30% Control (no leakage)  |
 |  [4] Feature Extraction --> S1 Linear-Power Stats + S2 + Red-Edge + Presto 384d (Joint + S1 + S2)  |
-|  [5] Model Training     --> IQR Outlier Cleaning + Class-weighted PyTorch MLP + XGBoost Ensemble   |
-|  [6] Vectorized Infer.  --> Asynchronous CPU-GPU tile inference with dynamic Bayesian calibration  |
+|  [5] Model Training     --> 5-MAD Outlier Cleaning + Auto-Calibrated PyTorch MLP + XGBoost        |
+|  [6] Vectorized Infer.  --> Two-Pass Seam-Free Tile Inference + Dynamic Bayesian Calibration       |
 |  [7] Cropland Masking   --> Agricultural mask application, footprint clipping & pyramid overviews  |
 |  [8] Accuracy Reporting --> Memory-safe point validation metrics, F1-scores & styled Excel report  |
 +----------------------------------------------------------------------------------------------------+
@@ -516,7 +526,7 @@ Located in `2_classifier/`, this toolbox implements object-based image analysis 
 
 * **Master runner script**: `run_classifier.py`
 * **Internal engines (`modules/`)**:
-  * `classifier_mlpxgb_presto.py`: Enhanced multimodal fusion ensemble combining NASA Harvest Presto 384d transformer embeddings (with temporal S1-to-S2 interpolation), biophysical Red-Edge (`NDRE1`, `NDRE2`) and SAR (`RVI`, `CR`, `Delta_VH`) indices, parcel-grouped (`seg_id`) train/validation splitting, IQR-normalized outlier pruning, PyTorch Deep MLP, XGBoost GBDT, vectorized chunk I/O, and spatial uncertainty estimation (`[S1 + S2] [SOTA]`). Aliases: `mlpxgb_presto_s1s2`, `s1s2`.
+  * `classifier_mlpxgb_presto.py`: Enhanced multimodal fusion ensemble combining NASA Harvest Presto 384d/512d transformer embeddings (with chronological monthly aggregation `_aggregate_monthly_for_presto` and heterogeneous-mask batch grouping `_encode_safe`), biophysical Red-Edge (`NDRE1`, `NDRE2`) and SAR (`RVI`, `CR`, `Delta_VH`) indices, optional NISAR L-band tri-sensor fusion, parcel-grouped (`seg_id`) train/validation splitting, per-class 5-MAD outlier pruning (<=5%/class) with `SimpleImputer` before `RobustScaler`, auto-calibrated PyTorch Deep MLP + XGBoost GBDT fusion (`--mlp_weight auto`), Two-Pass Seam-Free Stage 6 inference, and spatial uncertainty estimation (`[S1 + S2 (+ NISAR)] [SOTA]`). Aliases: `mlpxgb_presto_s1s2`, `s1s2`.
   * `multi_orbit_merger.py`: Nationwide multi-orbit mosaic blender supporting `--method confidence`, `priority`, and `majority`.
   * `presto_model.py`: Embedded NASA Harvest Presto transformer foundation architecture.
   *(Note: Legacy engines `classifier_otb.py` and `classifier_presto_s1.py` have been archived to `Archive_scripts/`)*
@@ -553,9 +563,10 @@ Located in `2_classifier/`, this tool combines multiple single-orbit classificat
                                                   v
                      +----------------------------------------------------------+
                      | [Post-Processing, Pyramids & National Validation]        |
-                     | 1. Cropland-masked seam sieve filter (slivers < 4 px)    |
-                     | 2. Multi-scale pyramid overviews [2, 4, 8, 16, 32, 64]   |
-                     | 3. Aggregated national confusion matrix & area report    |
+                     | 1. Parcel-level LPIS consensus (skips sieve in LPIS)   |
+                     | 2. Cropland-masked seam sieve (SLIC/SAM slivers <4 px) |
+                     | 3. Multi-scale pyramid overviews [2, 4, 8, 16, 32, 64] |
+                     | 4. Leak-free cross-orbit report & WGS84 area stats     |
                      +----------------------------+-----------------------------+
                                                   |
                                                   v
@@ -569,7 +580,7 @@ Located in `2_classifier/`, this tool combines multiple single-orbit classificat
 
 * **Master runner script**: `run_merge.py`
 * **Internal engine (`modules/`)**:
-  * `multi_orbit_merger.py`: Multi-strategy mosaic blending (`confidence`, `priority`, `majority`) with cross-track swath-edge cosine feathering, cropland-masked morphological seam sieve post-processing, national confidence map export, pyramid overview generation, and national statistical aggregation.
+  * `multi_orbit_merger.py`: Multi-strategy mosaic blending (`confidence`, `priority`, `majority`) with cross-track swath-edge cosine feathering, parcel-level LPIS consensus (preventing split parcels along orbit seams and bypassing pixel-wise sieve in LPIS mode), cropland-masked morphological seam sieve for SLIC/SAM modes, leak-free cross-orbit validation filtering (`15 m` / shared parcel ID overlap exclusion), exact WGS84 ellipsoidal pixel area computation, national confidence map export, pyramid overview generation, and national statistical aggregation.
 
 ---
 
@@ -676,31 +687,31 @@ This section provides an exhaustive, beginner-friendly, end-to-end operational g
 ========================================================================================================
                                       END-TO-END PIPELINE ARCHITECTURE
 ========================================================================================================
- [PHASE 1: Sentinel-1 SAR]       [PHASE 2: Sentinel-2 Optical]       [INPUTS: samples.shp + NUTS2]
+ [PHASE 1: Sentinel-1 SAR]       [PHASE 2: Sentinel-2 Optical]       [PHASE 2b: NISAR L-band (opt.)]
            |                                  |                                       |
            v                                  v                                       v
-  S1 Dual-Pol Stack (VH/VV)        S2 126-Band Timeseries            Ground Truth & Administrative Mask
-  (Float32, 10m, EPSG:3857)        (Int16, 14 DOYs, 9 bands)         (EPSG:3857, crop_id attributes)
+  S1 Dual-Pol Stack (VH/VV)        S2 126-Band Timeseries            NISAR GCOV Stack (4*T bands)
+  (Float32, 10m, EPSG:3857)        (UInt16, 14-16 DOYs, 9 bands)     (Float32, 10m, EPSG:3857)
            \                                  /                                       /
             \                                /                                       /
              +------------------------------+---------------------------------------+
-                                            |
+                                            |  (+ samples.shp, NUTS2, optional LPIS)
                                             v
                       [PHASE 3: Multimodal Machine Learning Classifier]
                       - Stage 1: Multimodal Data Footprint Generation
                       - Stage 2: High-SNR SAR Composites (Seasonal & Summed) & OBIA Segmentation
-                      - Stage 3: Stratified Sample Partitioning (70% Train / 30% Test)
-                      - Stage 4: Feature Extraction (S1 Stats + S2 + Presto 128d Embeddings)
-                      - Stage 5: Model Training (PyTorch Deep MLP + XGBoost Ensemble)
-                      - Stage 6: High-Speed Vectorized Tile Inference (Bayesian Priors)
+                      - Stage 3: Parcel-Grouped Stratified Split (70% Train / 30% Test)
+                      - Stage 4: Feature Extraction (S1 + S2 [+ NISAR] + Presto 384d/512d)
+                      - Stage 5: Model Training (5-MAD + Auto-Calibrated MLP + XGBoost Ensemble)
+                      - Stage 6: Two-Pass Seam-Free Vectorized Tile Inference (Bayesian Priors)
                       - Stage 7: Cropland & Data Footprint Masking
                       - Stage 8: Validation Accuracy Assessment & Excel Report (.xlsx)
                                             |
                                             v
                          [PHASE 4: Nationwide Multi-Orbit Merger]
-                         - Multi-orbit confidence-weighted blending in overlaps
-                         - Morphological sieve post-processing
-                         - Seamless national crop map & statistical aggregation
+                         - Parcel-level LPIS consensus / confidence-weighted blending
+                         - Cropland-masked seam sieve (SLIC/SAM) & leak-free validation
+                         - Seamless national crop map & WGS84 ellipsoidal area stats
 ========================================================================================================
 ```
 
@@ -710,36 +721,36 @@ This section provides an exhaustive, beginner-friendly, end-to-end operational g
 
 #### What happens behind the scenes:
 1. **Stage 1 (Radiometric Calibration, Orthorectification & Slice Assembly)**:
-   - Supports **two data ingestion pathways**: direct reading from local CreoDIAS storage (`--source creodias` / `--source cog`) or automated downloading from the Copernicus Data Space Ecosystem OData API (`--source cdse`).
+   - Supports **two data ingestion pathways**: direct reading from local CreoDIAS storage (`--source creodias` / `--source cog`, with `s3fs` `Errno 5` retries, sibling `IW_GRDH_1S` ↔ `IW_GRDH_1S-COG` fallback, and incomplete-date slice-assembly guards) or automated downloading from the Copernicus Data Space Ecosystem OData API (`--source cdse`).
    - Performs 2D thermal noise removal (TNR), GRD border noise removal (BNR), and radiometric calibration from raw digital numbers (`DN`) to physical linear radar cross-section (`Sigma0`).
-   - In **Pure Python mode (`--engine python`, default)**, orthorectifies each slice using exact Range-Doppler foreshortening equations with the **Copernicus 30 m Global DEM** and **incidence angle radiometric normalization** ($\theta_{\text{ref}} = 37.5^\circ$) directly onto a locked 10.0 m `EPSG:3857` grid and stitches daily slices into `slice_assembly/{YYYYMMDD}.tif` without requiring ESA SNAP.
+   - In **Pure Python mode (`--engine python`, default)**, orthorectifies each slice using exact Range-Doppler foreshortening equations with the **Copernicus 30 m Global DEM**, **embedded `EGM2008` geoid LUT**, and **incidence angle radiometric normalization** ($\theta_{\text{ref}} = 37.5^\circ$) directly onto a locked 10.0 m `EPSG:3857` grid and stitches daily slices into `slice_assembly/{YYYYMMDD}.tif` without requiring ESA SNAP.
 2. **Stage 2 (Multi-Temporal Coregistration)**:
    - In **Pure Python mode (`--engine python`)**, aligns all daily orthorectified slices onto the master 10.0 m `EPSG:3857` grid, verifies sub-pixel registration via 2D FFT phase cross-correlation, and writes `wrapped/python_stack_manifest.json`.
    - In **ESA SNAP mode (`--engine snap`)**, runs SNAP `CreateStack` sub-pixel cross-correlation and Range-Doppler terrain correction with the Copernicus 30 m Global DEM (`BILINEAR_INTERPOLATION`).
 3. **Stage 3 (Multi-Temporal Despeckling, Stacking & NUTS2 Clipping)**:
    - Applies the vectorized **Multi-Temporal Quegan Speckle Filter** in linear power domain (`--filter_window 7`) with a halo overlap buffer across `2048 x 2048` blocks, suppressing granular radar speckle while eliminating block boundaries and preserving 10 m field edges.
    - Preserves the **full native ~6-day Sentinel-1 radar time series** across all acquired passes (`VV` and `VH` polarizations).
-   - Converts backscatter to decibels (`dB = 10 * log10(Sigma0)`), clips to the country NUTS2 administrative boundary in `EPSG:3857` at 10.0 m resolution, and writes the final multi-temporal dual-polarization BigTIFF (`1_input_stacks/`, `COMPRESS=DEFLATE`, `PREDICTOR=3`, `NUM_THREADS=ALL_CPUS`) with 6 pyramid overview layers (`.ovr`).
+   - Converts backscatter to decibels (`dB = 10 * log10(Sigma0)`), clips to the country NUTS2 administrative boundary in `EPSG:3857` at 10.0 m resolution, and writes the final multi-temporal dual-polarization BigTIFF (`1_input_stacks/`, `COMPRESS=DEFLATE`, `PREDICTOR=3`, `NUM_THREADS=ALL_CPUS`) with 6 pyramid overview layers (`.ovr`). Passing `--cleanup` reclaims intermediate calibrated/slice rasters once the final stack is verified.
 
-#### How to execute:
+#### How to execute (run from `1_Sentinel-1_preprocessor/`):
 ```bash
 # 1. Pure Python full automated run from local CreoDIAS archive (no ESA SNAP required):
-python 1_Sentinel-1_preprocessor/run_s1_preprocessor.py --country PT --source creodias --engine python -s 2024-10-15 -e 2025-09-15 --exclude_winter --stage A --threads 4
+python run_s1_preprocessor.py --country PT --source creodias --engine python -s 2024-10-15 -e 2025-09-15 --exclude_winter --stage A --threads 4 --cleanup
 
 # 2. Pure Python full automated run downloading from Copernicus CDSE API:
-python 1_Sentinel-1_preprocessor/run_s1_preprocessor.py --country PT --source cdse --engine python -s 2024-10-15 -e 2025-09-15 --exclude_winter --stage A --threads 4
+python run_s1_preprocessor.py --country PT --source cdse --engine python -s 2024-10-15 -e 2025-09-15 --exclude_winter --stage A --threads 4 --cleanup
 
 # 3. Process a single orbit track in Pure Python (e.g. Portugal orbit 52):
-python 1_Sentinel-1_preprocessor/run_s1_preprocessor.py --track PT/orbit_52 --source creodias --engine python -s 2024-10-15 -e 2025-09-15 --exclude_winter --stage A
+python run_s1_preprocessor.py --track PT/orbit_52 --source auto --engine python -s 2024-10-15 -e 2025-09-15 --exclude_winter --stage A --cleanup
 
 # 4. Exclude winter freeze period (December 1 to February 14) for Poland:
-python 1_Sentinel-1_preprocessor/run_s1_preprocessor.py --country PL --source creodias --engine python -s 2024-10-15 -e 2025-09-15 --exclude_winter --stage A
+python run_s1_preprocessor.py --country PL --source auto --engine python -s 2025-10-15 -e 2026-09-30 --exclude_winter --stage A --cleanup
 
 # 5. Legacy ESA SNAP GPT engine execution:
-python 1_Sentinel-1_preprocessor/run_s1_preprocessor.py --track PT/orbit_52 --source cog --engine snap -s 2024-10-15 -e 2025-09-15 --exclude_winter --stage A
+python run_s1_preprocessor.py --track PT/orbit_52 --source cog --engine snap -s 2024-10-15 -e 2025-09-15 --exclude_winter --stage A
 
 # 6. Interactive wizard mode (guides you step-by-step):
-python 1_Sentinel-1_preprocessor/run_s1_preprocessor.py
+python run_s1_preprocessor.py
 ```
 
 #### Expected output artifact:
@@ -755,61 +766,64 @@ python 1_Sentinel-1_preprocessor/run_s1_preprocessor.py
    - Queries Copernicus CDSE API (`--source cdse`) or local CreoDIAS `/eodata` archive (`--source creodias`) for Sentinel-2 L2A BOA surface reflectance tiles intersecting the country territory.
    - Extracts visible bands (`B02`, `B03`, `B04`) from `R10m` at their full **native 10 m spatial resolution** (`10980 x 10980` px) when available, and Red-Edge/NIR/SWIR bands (`B05`, `B06`, `B07`, `B8A`, `B11`, `B12`) + `SCL` from `R20m` (`5490 x 5490` px).
    - Strictly masks out clouds, thin cirrus, cloud shadows, snow, and defective pixels, saving clean GeoTIFFs to `workingDirs/{COUNTRY}/S2/{TILE}_tif/`.
-2. **Stage 2 (14-DOY Synthetic Time-Series Interpolation & Whittaker Smoothing)**:
-   - Evaluates the temporal distribution of cloud-free observations across 14 standardized agricultural reference dates tailored to regional European profiles (Mediterranean DOY 45–280, Continental DOY 80–287, Northern DOY 105–300).
+2. **Stage 2 (14–16 DOY Synthetic Time-Series Interpolation & Whittaker Smoothing)**:
+   - Evaluates the temporal distribution of cloud-free observations across standardized agricultural reference dates tailored to regional European profiles (Mediterranean DOY 45–280, Transitional France 16 DOYs 55–287, Continental DOY 80–287, Northern DOY 105–300).
    - Computes multi-core linear interpolation between nearest forward and backward clear observations for all 9 bands at their native resolution (`10 m` or `20 m`), dynamically resampling the `SCL` mask with a bounded LRU cache (`<= 24` entries).
    - Applies a vectorized **Whittaker penalized least-squares smoother** (`--enable_whittaker`, `lambda = 15.0`) across the temporal DOY profile, suppressing cloud spikes and shadow artifacts to ensure continuous phenological trajectories.
    - Saves synthetic composite tiles to `workingDirs/{COUNTRY}/S2/{TILE}/_synthetic_s2/day{DOY}_{YEAR}/`.
-3. **Stage 3 (SAR Grid Matching, ZSTD Stacking & Timestamped Naming)**:
+3. **Stage 3 (SAR Grid Matching, Baseline Harmonization, ZSTD Stacking & Timestamped Naming)**:
    - Reads the Sentinel-1 SAR stack bounding box and spatial resolution as the master geometric reference.
    - Performs sub-pixel resampling (`dX = 0.000 m, dY = 0.000 m`) ensuring 100% pixel-for-pixel alignment between optical reflectances and radar backscatter.
-   - Compiles all 14 DOYs x 9 spectral bands into a unified 126-band BigTIFF using **high-speed ZSTD level 3 compression (`PREDICTOR=2`)** with 6 pyramid overview layers.
-   - Generates standardized temporal filenames matching the SAR standard: `{COUNTRY}_{END_DATE}_{START_DATE}_S2_timeseries.tif` (with instant backward-compatible alias).
+   - Harmonizes Sentinel-2 Processing Baseline `04.00+` (`-1000` BOA offset) and writes metadata tag `BOA_OFFSET_CORRECTED=1`.
+   - Compiles all regional DOYs x 9 spectral bands into a unified `UInt16` BigTIFF (126 bands; 144 bands for `FR`) using **high-speed ZSTD level 3 compression (`PREDICTOR=2`)** with 6 pyramid overview layers.
+   - Generates standardized per-orbit temporal filenames matching the SAR standard: `{COUNTRY}_orbit_{ORBIT}_{END_DATE}_{START_DATE}_S2_timeseries.tif` (with instant backward-compatible alias `{COUNTRY}_orbit_{ORBIT}_S2_timeseries.tif`).
 
-#### How to execute:
+#### How to execute (run from `1a_Sentinel-2_preprocessor/`):
 ```bash
 # Recommended: Full automated run for Portugal from local CreoDIAS archive with Whittaker smoother:
-python 1a_Sentinel-2_preprocessor/run_s2_preprocessor.py --country PT --source creodias -s 2024-10-15 -e 2025-09-15 --enable_whittaker --stage A --threads 8
+python run_s2_preprocessor.py --country PT --source creodias -s 2024-10-15 -e 2025-09-15 --enable_whittaker --whittaker_lambda 15.0 --stage A --threads 8
 
 # Full automated run downloading from Copernicus CDSE API:
-python 1a_Sentinel-2_preprocessor/run_s2_preprocessor.py --country PT --source cdse -s 2024-10-15 -e 2025-09-15 --enable_whittaker --stage A --threads 8
+python run_s2_preprocessor.py --country PT --source cdse -s 2024-10-15 -e 2025-09-15 --enable_whittaker --whittaker_lambda 15.0 --stage A --threads 8
 
-# Process a single orbit track:
-python 1a_Sentinel-2_preprocessor/run_s2_preprocessor.py --track PT/orbit_52 --source cdse -s 2024-10-15 -e 2025-09-15 --enable_whittaker --stage A --threads 8
+# Process a single orbit track (hybrid auto source):
+python run_s2_preprocessor.py --track PT/orbit_52 --source auto -s 2024-10-15 -e 2025-09-15 --enable_whittaker --whittaker_lambda 15.0 --stage A --threads 8
 
 # Interactive wizard mode (guides you step-by-step):
-python 1a_Sentinel-2_preprocessor/run_s2_preprocessor.py
+python run_s2_preprocessor.py
 ```
 
 #### Expected output artifact:
-* `workingDirs/{COUNTRY}/S2/{COUNTRY}_{END_DATE}_{START_DATE}_S2_timeseries.tif`  
-  *(126-band ZSTD-compressed optical BigTIFF, 10 m, EPSG:3857, matched 1:1 with SAR grid).*
+* `workingDirs/{COUNTRY}/orbit_{ORBIT}/1_input_stacks/{COUNTRY}_orbit_{ORBIT}_{END_DATE}_{START_DATE}_S2_timeseries.tif`  
+  *(`UInt16` 126-band [144-band for `FR`] ZSTD-compressed optical BigTIFF with `BOA_OFFSET_CORRECTED=1`, 10 m, `EPSG:3857`, matched 1:1 with SAR grid; alias `{COUNTRY}_orbit_{ORBIT}_S2_timeseries.tif`).*
 
 ---
 
 ### Phase 2b: NISAR L-band SAR preprocessing (`run_nisar_preprocessor.py`, optional)
 
 #### What happens behind the scenes:
-1. **Stage 1 (Granule Discovery, HDF5 Extraction & Radiometric Calibration)**:
-   - Discovers NISAR `L2 GCOV` (`.h5`) granules from local archives (`--source local`) or the NASA Alaska Satellite Facility (ASF DAAC) API (`--source asf` or `--source auto`), grouped into 12-day orbital repeat cycles.
-   - Extracts `HHHH_gamma0`, `HVHV_gamma0` (in dB), L-band Radar Vegetation Index (`RVI_L = 4 * HV / (HH + HV)`), and cross-ratio (`HH/HV` in dB).
+1. **Stage 1 (Hybrid Granule Discovery, HDF5 Extraction & Radiometric Calibration)**:
+   - Discovers NISAR `L2 GCOV` (`.h5`) granules via **hybrid `--source auto`** (date-scoped direct read from CreoDIAS `/eodata/NISAR` using `*_LATLON.kml` footprints with `locking=False`, plus automatic per-granule NASA ASF DAAC fallback on missing dates or `s3fs` `Errno 5` errors), or exclusively from `--source asf` / `--source local`.
+   - Applies **`±(cycle_days - 1)` cycle-boundary search padding** so adjacent passes at repeat-cycle boundaries do not create missing diagonal wedges, and supports **`--exclude_winter`** (Dec 1 – Feb 14).
+   - Extracts `HHHH_gamma0`, `HVHV_gamma0` (in dB), L-band Radar Vegetation Index (`RVI_L = 4 * HV / (HH + HV)`), and **linear power ratio `ratio_HH_HV = HH / HV`** (clipped to `[0.0, 50.0]`).
    - Suppresses swath-edge roll-off and internal NoData pinholes using cross-track border erosion, Euclidean Distance Transform (EDT) imputation, and 2D adaptive monotonic range-edge de-tapering.
 2. **Stage 2 (12-Day Cycle Mosaicking & `EPSG:3857` 10.0 m Grid Alignment)**:
-   - Performs along-track slit healing, cross-seam radiometric harmonization, and C1-continuous distance-squared feathering across adjacent frames.
+   - Enforces a **`98.5%` minimum AOI coverage gate** per cycle, along-track slit healing, cross-seam radiometric harmonization, and C1-continuous distance-squared feathering across adjacent frames.
    - Warps and clips each 12-day cycle mosaic to match the exact `EPSG:3857` (`10.0 m`) bounding box and pixel dimensions of the `Sentinel-1` / `Sentinel-2` reference stack.
-3. **Stage 3 (Multi-Temporal L-Band BigTIFF Stacking & Pyramid Overviews)**:
+3. **Stage 3 (Multi-Temporal L-Band BigTIFF Stacking, Pyramids & Verified Cleanup)**:
    - Compiles all 12-day cycle mosaics into a single multi-temporal `DEFLATE`-compressed BigTIFF (`4 * T` bands) with `[2, 4, 8, 16, 32, 64]` external pyramid overviews.
+   - Performs GDAL-verified stack integrity checks before deleting temporary `nisar_cycle_mosaics/` and `temp_nisar_extracted/` directories when `--cleanup` is enabled (disable with `--no_cleanup`).
 
-#### How to execute:
+#### How to execute (run from `1b_NISAR_preprocessor/`):
 ```bash
-# 1. Full automated run for a single orbit track (aligned 1:1 with S1/S2 stack):
-python 1b_NISAR_preprocessor/run_nisar_preprocessor.py --track PT/orbit_52 --source auto -s 2025-10-01 -e 2026-09-30 --stage A --threads 4
+# 1. Full automated hybrid run for a single orbit track (aligned 1:1 with S1/S2 stack, winter exclusion & cleanup):
+python run_nisar_preprocessor.py --track PT/orbit_52 --source auto -s 2025-10-01 -e 2026-09-30 --exclude_winter --cleanup --stage A --threads 4
 
 # 2. Full automated run across all orbits for a country from NASA ASF DAAC:
-python 1b_NISAR_preprocessor/run_nisar_preprocessor.py --country PT --source asf -s 2025-10-01 -e 2026-09-30 --stage A --threads 4
+python run_nisar_preprocessor.py --country PT --source asf -s 2025-10-01 -e 2026-09-30 --exclude_winter --stage A --threads 4
 
 # 3. Interactive wizard mode (guides you step-by-step):
-python 1b_NISAR_preprocessor/run_nisar_preprocessor.py
+python run_nisar_preprocessor.py
 ```
 
 #### Expected output artifact:
@@ -827,35 +841,32 @@ python 1b_NISAR_preprocessor/run_nisar_preprocessor.py
 | **1** | **Multimodal Data Footprint** | Computes binary spatial intersection of valid S1, S2, and NUTS2 regional boundaries (1 = valid, 0 = NoData). | `0_segmentation/*_data_footprint.tif` |
 | **2** | **High-SNR SAR Composites & OBIA** | Generates high-SNR SAR composite (**seasonal April–August composite** `*_sar_seasonal_composite.tif` or **full-season summed composite** `*_summed_composite.tif`) to suppress speckle. Delineates agricultural parcels using SLIC superpixels (with 64px halo buffer & Union-Find seam stitching), Meta AI SAM, or official LPIS cadastre. | `0_segmentation/*_sar_seasonal_composite.tif`<br>`0_segmentation/*_summed_composite.tif`<br>`0_segmentation/*_segmentation_{MODE}.tif` |
 | **3** | **Parcel-Grouped Stratified Sample Split** | Spatially intersects `samples.shp` with segment parcels (`seg_id`). Partitions points grouped by parcel into **70% training (`*_learn_{MODE}.shp`)** and **30% independent validation (`*_control_{MODE}.shp`)** so points inside the same field never split across train/validation. | `1_samples_and_features/*_learn_{MODE}.shp`<br>`1_samples_and_features/*_control_{MODE}.shp` |
-| **4** | **Multimodal Feature Extraction** | Extracts linear-power S1 SAR temporal backscatter statistics, 14-DOY S2 optical reflectances (`B02`–`B12`), physical Red-Edge and SAR indices (**RVI, CR, Delta_VH, NDVI, NDRE1 [B06/B05], NDRE2 [B07/B05], NDWI, CV/Std texture**), optional **NISAR L-band features (`HHHH`, `HVHV`, `RVI_L`, `HH/HV`, `Delta_HV_L`)**, and **384d (or 512d with NISAR) Joint, S1, S2, and NISAR Presto token embeddings** (automatic `S1 + S2` fallback when NISAR is absent). | `1_samples_and_features/*_mlpxgb_presto_learn_features_{MODE}.csv` |
-| **5** | **Model Training & Outlier Filtering** | Applies robust IQR feature normalization before 2% multivariate outlier pruning (`_clean_label_noise`), imputes `NaN`/`Inf` values, and fits class-weighted PyTorch Deep MLP (`BatchNorm1d`, `Dropout`, Cosine Annealing) and XGBoost GBDT (350 trees, histogram split) combined via soft-voting blend (65% MLP + 35% XGBoost). | `2_models/*_mlpxgb_presto_model_{MODE}.pkl` |
-| **6** | **Asynchronous Vectorized Tile Inference** | Runs an **asynchronous CPU producer thread** prefetching 2048 x 2048 blocks and computing vectorized `np.bincount` zonal aggregation, while the **GPU consumer** runs batched Presto embeddings and MLP forward passes in parallel. Applies dynamic Bayesian prior calibration and outputs classification, confidence, Shannon entropy uncertainty, and prediction margin maps. | `3_maps/*_classified_mlpxgb_presto_{MODE}.tif`<br>`3_maps/*_confidence_mlpxgb_presto_{MODE}.tif`<br>`3_maps/*_entropy_mlpxgb_presto_{MODE}.tif`<br>`3_maps/*_margin_mlpxgb_presto_{MODE}.tif` |
+| **4** | **Multimodal Feature Extraction** | Extracts linear-power S1 SAR temporal backscatter statistics, regional S2 optical reflectances (`B02`–`B12`), physical Red-Edge and SAR indices (**RVI, CR, Delta_VH, NDVI, NDRE1 [B06/B05], NDRE2 [B07/B05], NDWI, CV/Std texture**), optional **NISAR L-band features (`HHHH`, `HVHV`, `RVI_L`, `CR_L`, `Delta_HV_L`)**, and **384d (or 512d with NISAR) Joint, S1, S2, and NISAR Presto token embeddings** using chronological monthly aggregation (`_aggregate_monthly_for_presto`) and heterogeneous-mask batch grouping (`_encode_safe`), with automatic `S1 + S2` fallback when NISAR is absent. | `1_samples_and_features/*_mlpxgb_presto_learn_features_{MODE}.csv` |
+| **5** | **Model Training & Outlier Filtering** | Applies per-class **5-MAD multivariate outlier pruning** (capped at 5% per class), runs `SimpleImputer` prior to `RobustScaler`, and fits class-weighted PyTorch Deep MLP (`BatchNorm1d`, `Dropout`, Cosine Annealing) and XGBoost GBDT (350 trees, histogram split) combined via **auto-calibrated probability fusion (`--mlp_weight auto`)** optimizing blend weight and branch temperatures `(w, T_MLP, T_XGB)` on an internal validation split. | `2_models/*_mlpxgb_presto_model_{MODE}.pkl` |
+| **6** | **Two-Pass Seam-Free Vectorized Tile Inference** | **Pass 1** streams `2048 x 2048` blocks to accumulate complete pixel statistics for every parcel (including parcels straddling tile boundaries). **Pass 2** runs batched GPU Presto (`_encode_safe`) and PyTorch MLP / XGBoost inference, applies dynamic Bayesian prior calibration, and writes classification, confidence, Shannon entropy uncertainty, and prediction margin maps via O(1) LUT reconstruction. | `3_maps/*_classified_mlpxgb_presto_{MODE}.tif`<br>`3_maps/*_confidence_mlpxgb_presto_{MODE}.tif`<br>`3_maps/*_entropy_mlpxgb_presto_{MODE}.tif`<br>`3_maps/*_margin_mlpxgb_presto_{MODE}.tif` |
 | **7** | **Cropland Masking & Pyramid Overviews** | Applies high-resolution agricultural mask (`AgriMasks/{COUNTRY}/`), clips to the multimodal footprint, and builds multi-scale pyramid overviews (`[2, 4, 8, 16, 32, 64]`). | `3_maps/*_classified_masked_mlpxgb_presto_{MODE}.tif`<br>`3_maps/*_confidence_masked_mlpxgb_presto_{MODE}.tif`<br>`3_maps/*_entropy_masked_mlpxgb_presto_{MODE}.tif`<br>`3_maps/*_margin_masked_mlpxgb_presto_{MODE}.tif` |
-| **8** | **Memory-Safe Accuracy Assessment** | Evaluates predictions against the independent 30% control dataset using O(1) point reads (`ReadAsArray(px, py, 1, 1)`). Computes full confusion matrix, Overall Accuracy (OA), Cohen's Kappa, User's Accuracy (Precision), Producer's Accuracy (Recall), and F1-scores. | `4_reports/report_*_mlpxgb_presto_{MODE}.xlsx` |
+| **8** | **Memory-Safe Accuracy Assessment** | Evaluates predictions against the independent 30% control dataset using O(1) point reads (`ReadAsArray(px, py, 1, 1)`). Computes full confusion matrix, Overall Accuracy (OA), Cohen's Kappa, User's Accuracy (Precision), Producer's Accuracy (Recall), F1-scores, and exact WGS84 ellipsoidal crop areas. | `4_reports/report_*_mlpxgb_presto_{MODE}.xlsx` |
 
-#### How to execute:
-```powershell
-# Recommended SOTA: Multimodal Deep MLP + XGBoost + Presto with SLIC Superpixels (forcing fresh retraining with --overwrite):
-python 2_classifier/run_classifier.py --country PT --classifier mlpxgb_presto --seg_mode slic --overwrite --stage A
+#### How to execute (run from `2_classifier/`):
+```bash
+# Recommended SOTA: Multimodal Deep MLP + XGBoost + Presto with SLIC superpixels (auto-calibrated fusion):
+python run_classifier.py --country PT --classifier mlpxgb_presto --seg_mode slic --overwrite --stage A
 
 # Run single orbit track:
-python 2_classifier/run_classifier.py --track PT/orbit_52 --classifier mlpxgb_presto --seg_mode slic --overwrite --stage A
+python run_classifier.py --track PT/orbit_52 --classifier mlpxgb_presto --seg_mode slic --overwrite --stage A
 
-# Run specific single stages (e.g. Stage 4 Feature Extraction or Stage 6 Inference):
-python 2_classifier/run_classifier.py --track PT/orbit_52 --stage 4
-python 2_classifier/run_classifier.py --track PT/orbit_52 --stage 6
+# Run specific single stages (e.g. Stage 4 feature extraction or Stage 6 inference):
+python run_classifier.py --track PT/orbit_52 --stage 4
+python run_classifier.py --track PT/orbit_52 --stage 6
 
 # Run with official cadastral LPIS parcel vectors:
-python 2_classifier/run_classifier.py --track PT/orbit_52 --classifier mlpxgb_presto --seg_mode lpis --lpis_vector auxiliary_files/raster_files/AgriMasks/PT/parcels.gpkg --stage A
+python run_classifier.py --track PT/orbit_52 --classifier mlpxgb_presto --seg_mode lpis --lpis_vector ../auxiliary_files/raster_files/AgriMasks/PT/parcels.gpkg --stage A
 
 # Run with Meta AI SAM vision foundation model segmentation:
-python 2_classifier/run_classifier.py --track PT/orbit_52 --classifier mlpxgb_presto --seg_mode sam --stage A
-
-# Run single-radar S1-only Presto ANN classifier:
-python 2_classifier/run_classifier.py --track PT/orbit_52 --classifier presto_s1 --seg_mode slic --stage A
+python run_classifier.py --track PT/orbit_52 --classifier mlpxgb_presto --seg_mode sam --stage A
 
 # Interactive setup wizard (guides you step-by-step):
-python 2_classifier/run_classifier.py
+python run_classifier.py
 ```
 
 ---
@@ -865,21 +876,22 @@ python 2_classifier/run_classifier.py
 #### What happens behind the scenes:
 1. Discovers all processed single-orbit classification maps and confidence rasters for the target country.
 2. Identifies overlapping swath zones between adjacent satellite orbits and computes a **cross-track swath-edge cosine feathering mask (~2.5 km taper)** to smoothly down-weight outer orbit margins.
-3. In overlapping pixels, applies **confidence-weighted blending**:
-   For each overlapping pixel, the classification from the orbit with higher feathered prediction confidence is selected, while saving the nationwide blended confidence raster (`{COUNTRY}_national_confidence{suffix}.tif`).
-4. Applies a **cropland-mask-protected morphological seam sieve filter** (removing 1–3 pixel `< 0.04 ha` seam slivers strictly inside valid agricultural parcels while preserving small `< 0.5 ha` fields and never altering the `0` non-agricultural background).
-5. Aggregates confusion matrices and latitude-corrected Web Mercator (`cosh^2`) crop hectarage from all orbits into a consolidated national statistical performance report.
+3. In overlapping zones:
+   - In **`--seg_mode lpis`**, applies **parcel-level LPIS consensus** so every cadastral parcel receives a single consistent crop class across orbit overlap seams (pixel-wise sieve filtering is skipped in LPIS mode).
+   - In **`slic`/`sam` modes**, applies **confidence-weighted blending**: the classification from the orbit with higher feathered prediction confidence is selected, while saving the nationwide blended confidence raster (`{COUNTRY}_national_confidence{suffix}.tif`).
+4. For non-LPIS modes, applies a **cropland-mask-protected morphological seam sieve filter** (removing 1–3 pixel `< 0.04 ha` seam slivers strictly inside valid agricultural parcels while preserving small `< 0.5 ha` fields and never altering the `0` non-agricultural background).
+5. Runs a **strict leak-free cross-orbit validation filter** (dropping validation points overlapping any orbit's training set within `15 m` or sharing a parcel ID) and aggregates confusion matrices and **exact WGS84 ellipsoidal pixel area** crop hectarage from all orbits into a consolidated national statistical performance report.
 
-#### How to execute:
-```powershell
+#### How to execute (run from `2_classifier/`):
+```bash
 # Merge SLIC superpixel classification maps across all orbits for Portugal (with SOTA ensemble):
-python 2_classifier/run_merge.py --country PT --classifier mlpxgb_presto --seg_mode slic
+python run_merge.py --country PT --classifier mlpxgb_presto --seg_mode slic
 
 # Merge LPIS cadastral classification maps across all orbits for the Netherlands:
-python 2_classifier/run_merge.py --country NL --classifier mlpxgb_presto --seg_mode lpis
+python run_merge.py --country NL --classifier mlpxgb_presto --seg_mode lpis
 
 # Merge Meta AI SAM classifications using confidence blending:
-python 2_classifier/run_merge.py --country PT --classifier mlpxgb_presto --seg_mode sam --method confidence
+python run_merge.py --country PT --classifier mlpxgb_presto --seg_mode sam --method confidence
 ```
 
 #### Expected output artifacts:
@@ -973,11 +985,10 @@ In version 3.0, Stage 6 (`stage_6_classify_vector`) has been re-architected with
 | **Average time per tile (2048 x 2048 px)** | 2.5 to 4.0 minutes | **4 to 7 seconds** | 🚀 **~35x speedup** |
 | **Total Stage 6 runtime (full country orbit)** | **24 to 48 hours** | **30 to 50 minutes** | ⚡ **~40x to 60x faster** |
 
-### Asynchronous GPU-CPU producer-consumer pipeline
-To maximize GPU tensor core utilization across massive multimodal satellite BigTIFFs, spatial tile inference employs a background prefetching producer-consumer threading model:
-1. **Background CPU producer**: Runs in a dedicated background worker (`threading.Thread`), sequentially prefetching the next 2048 x 2048 tile block from disk, computing vectorized `np.bincount` zonal aggregations, and packing candidate tensors.
-2. **Foreground GPU consumer**: Concurrently runs batched Presto embedding extraction and PyTorch Deep MLP forward passes on the current GPU tensor buffer (`cuda`).
-3. **Latency masking**: Disk read and feature assembly latency is completely hidden behind GPU tensor execution, cutting tile inference bottlenecks and achieving near 100% hardware saturation.
+### Two-pass seam-free tile inference
+To eliminate tile-boundary splits and safely handle variable swath-edge masks across massive multimodal satellite BigTIFFs, Stage 6 runs in two structured passes:
+1. **Pass 1 (full-parcel accumulation)**: Streams contiguous `2048 x 2048` blocks sequentially from disk, accumulating complete vectorized `np.bincount` pixel statistics for every parcel—including parcels that straddle tile boundaries—before inference begins.
+2. **Pass 2 (batched GPU inference & O(1) LUT reconstruction)**: Executes batched GPU Presto embedding extraction (with `_encode_safe` grouping heterogeneous masked-token counts along swath edges) and PyTorch Deep MLP / XGBoost inference, applies dynamic Bayesian prior calibration, and writes tile predictions back via direct array indexing (`lut_pred[sub_seg]`).
 
 ---
 
@@ -985,14 +996,17 @@ To maximize GPU tensor core utilization across massive multimodal satellite BigT
 
 ```text
 AIML_CropMapper_Cloud/
+├── common/                              # Shared cross-toolbox helpers
+│   └── europe_config.py                 # Canonical orbits, regional DOYs & WGS84 ellipsoidal area
 ├── 1_Sentinel-1_preprocessor/           # Sentinel-1 SAR pipeline
 │   ├── run_s1_preprocessor.py           # Unified S1 CLI & interactive wizard
 │   ├── config_s1.json                   # Active S1 config (CDSE credentials, SNAP paths)
 │   ├── config_s1.example.json           # Template S1 config
 │   ├── modules/                         # Core S1 processing modules
 │   │   ├── s1_python_processor.py       # Pure Python SAR engine (no ESA SNAP required)
-│   │   ├── s1_calibration_cog.py        # CreoDIAS local COG calibration
-│   │   ├── s1_calibration_creodias.py   # CreoDIAS local SAFE calibration
+│   │   ├── geoid_egm2008.py             # Embedded EGM2008 geoid undulation LUT
+│   │   ├── s1_calibration_cog.py        # CreoDIAS local COG calibration & fallback
+│   │   ├── s1_calibration_creodias.py   # CreoDIAS local SAFE calibration & fallback
 │   │   ├── s1_calibration_cdse.py       # CDSE API GRDH calibration
 │   │   ├── s1_coregistration.py         # Multi-temporal coregistration (Python & SNAP)
 │   │   └── s1_stack_clip.py             # Quegan despeckling, stacking & NUTS2 clipping
@@ -1047,6 +1061,7 @@ AIML_CropMapper_Cloud/
 │           │   ├── 3_maps/              # Classified GeoTIFFs & confidence maps
 │           │   └── 4_reports/           # Validation accuracy reports & confusion matrices (.xlsx)
 │           └── _temp_processing/        # Isolated transient buffer (slices, tiles, DOY mosaics)
+├── tests/                               # Automated unit & regression test suite
 ├── environment.yml                      # Conda / Mamba environment definition
 └── README.md                            # Complete technical documentation
 ```
@@ -1062,16 +1077,16 @@ The table below catalogs every intermediate and final output artifact generated 
 | **S1 Stage 3** | `1_input_stacks/` | `{COUNTRY}_orbit_{ORBIT}_*_VH_VV.tif` | `Float32`, 2N b. | **Final C-Band SAR BigTIFF**: Full native S1 time series, 10m, EPSG:3857 with `.ovr`. |
 | **S2 Stage 1** | `_temp_processing/{TILE}_tif/` | `*_{BAND}.tif` | `UInt16`, 1 band | Masked surface reflectance (`R10m` for `B02–B04`, `R20m` for `B05–B12` & `SCL`). |
 | **S2 Stage 2** | `_temp_processing/{TILE}/_synthetic_s2/` | `day{DOY}_{YEAR}/{BAND}.tif` | `UInt16`, 1 band | 14-DOY synthetic cloud-free interpolated & Whittaker-smoothed spectral bands. |
-| **S2 Stage 3** | `1_input_stacks/` | `{COUNTRY}_orbit_{ORBIT}_S2_timeseries.tif` | `Int16`, 126 bands | **Final Optical BigTIFF**: 14 dates x 9 bands, 10m grid matched 1:1 to S1. |
-| **NISAR 1–3** *(opt.)* | `1_input_stacks/` | `{COUNTRY}_orbit_{ORBIT}_*_NISAR_GCOV_L_timeseries.tif` | `Float32`, 4K b. | **Optional L-Band SAR BigTIFF**: `HHHH`, `HVHV`, `RVI_L`, `ratio_HH_HV` matched 1:1 to S1/S2. |
+| **S2 Stage 3** | `1_input_stacks/` | `{COUNTRY}_orbit_{ORBIT}_{END_DATE}_{START_DATE}_S2_timeseries.tif` | `UInt16`, 126 b. (144 for `FR`) | **Final optical BigTIFF**: 14–16 DOYs x 9 bands, `BOA_OFFSET_CORRECTED=1`, 10 m grid matched 1:1 to S1 (alias `{COUNTRY}_orbit_{ORBIT}_S2_timeseries.tif`). |
+| **NISAR 1–3** *(opt.)* | `1_input_stacks/` | `{COUNTRY}_orbit_{ORBIT}_*_NISAR_GCOV_L_timeseries.tif` | `Float32`, 4K b. | **Optional L-band SAR BigTIFF**: `HHHH`, `HVHV`, `RVI_L`, linear `ratio_HH_HV` (`[0, 50]`), matched 1:1 to S1/S2. |
 | **Classif. 1** | `2_classification/0_segmentation/`| `{COUNTRY}_{ORBIT}_data_footprint.tif` | `Byte`, 1 band | **Binary Valid Footprint**: Spatial intersection of valid S1, S2, and NUTS2. |
 | **Classif. 2** | `2_classification/0_segmentation/`| `{COUNTRY}_{ORBIT}_sar_seasonal_composite.tif` | `Float32`, 1 band | **Primary Seasonal SAR Composite**: April–August multi-temporal speckle-reduced backscatter. |
 | **Classif. 2** | `2_classification/0_segmentation/`| `{COUNTRY}_{ORBIT}_summed_composite.tif` | `Float32`, 1 band | **Summed Composite**: Multi-temporal sum across all SAR bands (high-SNR fallback). |
 | **Classif. 2** | `2_classification/0_segmentation/`| `{COUNTRY}_{ORBIT}_segmentation_{MODE}.tif` | `UInt32`, 1 band | **OBIA Segment Objects**: Integer raster with unique parcel identifiers. |
 | **Classif. 3** | `2_classification/1_samples_and_features/` | `{COUNTRY}_{ORBIT}_learn_{MODE}.shp` | Vector Points | Parcel-grouped stratified 70% training points with spatial attributes. |
 | **Classif. 3** | `2_classification/1_samples_and_features/` | `{COUNTRY}_{ORBIT}_control_{MODE}.shp` | Vector Points | Parcel-grouped stratified 30% independent validation points. |
-| **Classif. 4** | `2_classification/1_samples_and_features/` | `{COUNTRY}_{ORBIT}_mlpxgb_presto_learn_features_{MODE}.csv` | Tabular CSV | Extracted S1 statistics, S2 reflectances, physical indices, optional NISAR L-band stats, and Presto tokens (~560+ / ~707+ feats). |
-| **Classif. 5** | `2_classification/2_models/` | `{COUNTRY}_{ORBIT}_mlpxgb_presto_model_{MODE}.pkl` | Pickle Checkpoint | Serialized PyTorch Deep MLP weights + XGBoost GBDT trees + label encoder + scaler. |
+| **Classif. 4** | `2_classification/1_samples_and_features/` | `{COUNTRY}_{ORBIT}_mlpxgb_presto_learn_features_{MODE}.csv` | Tabular CSV | Extracted S1 statistics, S2 reflectances, physical indices, optional NISAR L-band stats, and Presto tokens with monthly aggregation (~560+ / ~707+ feats). |
+| **Classif. 5** | `2_classification/2_models/` | `{COUNTRY}_{ORBIT}_mlpxgb_presto_model_{MODE}.pkl` | Pickle checkpoint | 5-MAD-cleaned, imputed, scaled PyTorch Deep MLP + XGBoost GBDT ensemble with auto-calibrated `(w, T_MLP, T_XGB)` weights. |
 | **Classif. 6** | `2_classification/3_maps/` | `{COUNTRY}_{ORBIT}_classified_mlpxgb_presto_{MODE}.tif` | `UInt16`, 1 band | Raw pixel crop classification raster (pixel value = numeric `crop_id`). |
 | **Classif. 6** | `2_classification/3_maps/` | `{COUNTRY}_{ORBIT}_confidence_mlpxgb_presto_{MODE}.tif` | `Float32`, 1 band | Softmax ensemble probability confidence map (`0.0` to `1.0`). |
 | **Classif. 6** | `2_classification/3_maps/` | `{COUNTRY}_{ORBIT}_entropy_mlpxgb_presto_{MODE}.tif` | `Float32`, 1 band | Normalized Shannon entropy spatial uncertainty map (`0.0` = certain, `1.0` = high confusion). |
@@ -1080,10 +1095,10 @@ The table below catalogs every intermediate and final output artifact generated 
 | **Classif. 7** | `2_classification/3_maps/` | `{COUNTRY}_{ORBIT}_confidence_masked_mlpxgb_presto_{MODE}.tif` | `Float32`, 1 band | **Final Track Confidence Map**: Cropland-masked confidence GeoTIFF. |
 | **Classif. 7** | `2_classification/3_maps/` | `{COUNTRY}_{ORBIT}_entropy_masked_mlpxgb_presto_{MODE}.tif` | `Float32`, 1 band | **Final Track Entropy Map**: Cropland-masked spatial entropy uncertainty GeoTIFF. |
 | **Classif. 7** | `2_classification/3_maps/` | `{COUNTRY}_{ORBIT}_margin_masked_mlpxgb_presto_{MODE}.tif` | `Float32`, 1 band | **Final Track Margin Map**: Cropland-masked prediction margin GeoTIFF. |
-| **Classif. 8** | `2_classification/4_reports/` | `report_{COUNTRY}_{ORBIT}_mlpxgb_presto_{MODE}.xlsx` | Styled Excel | Detailed validation report: Overall Accuracy, Cohen's Kappa, Confusion Matrix, F1-scores, and latitude-corrected Web Mercator (`cosh^2`) area statistics. |
-| **Merge 4** | `national_products/` | `{COUNTRY}_national_crop_map{suffix}.tif` | `Int32`, 1 band | **Seamless National Crop Map**: Swath-feathered confidence-blended multi-orbit BigTIFF. |
-| **Merge 4** | `national_products/` | `{COUNTRY}_national_confidence{suffix}.tif` | `Float32`, 1 band | **National Confidence Map**: Nationwide posterior probability confidence GeoTIFF (`0.0` to `1.0`). |
-| **Merge 4** | `national_products/` | `{COUNTRY}_final_metrics{suffix}.xlsx` | Styled Excel | Aggregated nationwide statistical validation report. |
+| **Classif. 8** | `2_classification/4_reports/` | `report_{COUNTRY}_{ORBIT}_mlpxgb_presto_{MODE}.xlsx` | Styled Excel | Detailed validation report: overall accuracy, Cohen's Kappa, confusion matrix, F1-scores, and exact WGS84 ellipsoidal area statistics. |
+| **Merge 4** | `national_products/` | `{COUNTRY}_national_crop_map{suffix}.tif` | `Int32`, 1 band | **Seamless national crop map**: parcel-level LPIS consensus or swath-feathered confidence-blended multi-orbit BigTIFF. |
+| **Merge 4** | `national_products/` | `{COUNTRY}_national_confidence{suffix}.tif` | `Float32`, 1 band | **National confidence map**: nationwide posterior probability confidence GeoTIFF (`0.0` to `1.0`). |
+| **Merge 4** | `national_products/` | `{COUNTRY}_final_metrics{suffix}.xlsx` | Styled Excel | Leak-free cross-orbit national validation report with exact WGS84 ellipsoidal area statistics. |
 
 ---
 
@@ -1150,24 +1165,45 @@ This project builds upon, integrates, and acknowledges key open-source libraries
 
 ---
 
-## Authors and citation
+## Authors, contributor roles, and citation
 
-If you use this software in your research or statistical production pipelines, please cite:
+Authorship and credit attribution follow the **FORCE11 Software Citation Principles** and the **CRediT taxonomy**: [CITATION.cff](CITATION.cff) lists the software author responsible for designing and implementing the codebase, while the tables and acknowledgments below transparently recognize development support, conceptual inspiration, validation, and consortium partners. Analytical publications based on national outputs co-author the respective domain analysts.
+
+### Software citation
 
 **APA format:**
-> Slesinski, P., Kotulak, N., Roos, M., Mróz, M., Mleczko, M., Gabriel, C., Hofer, N., Belton, S., Logakrishnan, M., Kästenbauer, M., Martins, C., Pallister, I. L. M., Gonçalves, I. (2025). *Sentinel-1 & Sentinel-2 OBIA crop type mapping pipeline (v3.0)*. [AIML4OS – One Stop Shop for Artificial Intelligence in Official Statistics](https://cros.ec.europa.eu/dashboard/aiml4os), Work Package 7, European Commission / Eurostat. Available at: https://github.com/AIML4OS/WP7-Crop-type-mapping
+> Slesinski, P. (2027). *AIML CropMapper Cloud: Sentinel-1, Sentinel-2 & NISAR OBIA crop type mapping pipeline (v3.0.0)*. [AIML4OS – One Stop Shop for Artificial Intelligence in Official Statistics](https://cros.ec.europa.eu/dashboard/aiml4os), Work Package 7, European Commission / Eurostat. Available at: https://github.com/AIML4OS/WP7-Crop-type-mapping
 
 **BibTeX:**
 ```bibtex
-@software{slesinski2025cropmapper,
-  author       = {Slesinski, Przemyslaw and Kotulak, Natalia and Roos, Marko and Mróz, Marek and Mleczko, Magdalena and Gabriel, Cristina and Hofer, Nina and Belton, Sam and Logakrishnan, Mohana and Kästenbauer, Mathias and Martins, Carla and Pallister, Ivana I. L. M. and Gonçalves, Isabel},
-  title        = {Sentinel-1 & Sentinel-2 OBIA crop type mapping pipeline},
+@software{slesinski2027cropmapper,
+  author       = {Slesinski, Przemyslaw},
+  title        = {AIML CropMapper Cloud: Sentinel-1, Sentinel-2 & NISAR OBIA crop type mapping pipeline},
   version      = {3.0.0},
-  year         = {2025},
+  year         = {2027},
   url          = {https://github.com/AIML4OS/WP7-Crop-type-mapping},
   organization = {AIML4OS – One Stop Shop for Artificial Intelligence in Official Statistics, Eurostat, European Commission}
 }
 ```
+
+### Contributor roles (CRediT taxonomy)
+
+| Contributor | Affiliation | Role & contribution |
+| :--- | :--- | :--- |
+| **Przemysław Ślesiński** | Statistics Poland (GUS) | **Lead author & software architect** — conceptualization, methodology, system architecture, full codebase implementation, pan-European verification, and technical documentation. |
+| **Natalia Kotulak** | Statistics Poland (GUS) | **Development support & testing** — operational testing, pipeline feedback, and country-scale processing support. |
+| **Marko Roos** | Statistics Netherlands (CBS) | **Development support & testing** — operational testing, LPIS/BRP feedback, and Netherlands processing support. |
+| **Marek Mróz**, **Magdalena Mleczko** | University of Warmia and Mazury in Olsztyn | **Methodological inspiration** — conceptual credit for multi-temporal SAR summation composites used in OBIA/SLIC segmentation. |
+
+### AIML4OS WP7 validation, results analysis, and consortium acknowledgments
+
+The following partners contributed downstream map validation, national statistical results analysis, and European consortium coordination within the **Eurostat AIML4OS Work Package 7** project:
+
+* **Cristina Gabriel**, **Isabel Gonçalves** — Statistics Portugal (INE)
+* **Nina Hofer**, **Mathias Kästenbauer** — Statistics Austria
+* **Sam Belton**, **Mohana Logakrishnan** — Central Statistics Office, Ireland
+* **Ivana I. L. M. Pallister** — Statistics Netherlands (CBS)
+* **Carla Martins** — Eurostat, European Commission
 
 ---
 

@@ -4,21 +4,27 @@ message: >-
   This citation is required under the terms of the Apache 2.0 License
   accompanying this software.
 
-title: "Sentinel-1 & Sentinel-2 OBIA Crop Type Mapping Pipeline"
-version: "2.5.0"
-date-released: "2026-08-31"
+title: "AIML CropMapper Cloud: Sentinel-1, Sentinel-2 & NISAR OBIA Crop Type Mapping Pipeline"
+version: "3.0.0"
+date-released: "2027-01-02"
 license: "Apache-2.0"
 repository-code: "https://github.com/AIML4OS/WP7-Crop-type-mapping"
 url: "https://github.com/AIML4OS/WP7-Crop-type-mapping"
 
 abstract: >-
   An automated, cloud-optimized object-based image analysis (OBIA) pipeline
-  designed to process Sentinel-1 SAR and Sentinel-2 optical time series for
+  designed to process Sentinel-1 C-band SAR (Pure Python Range-Doppler engine
+  with Copernicus 30 m DEM and embedded EGM2008 geoid LUT, or optional ESA SNAP),
+  Sentinel-2 multispectral optical time series (regional 14-16 DOY
+  Whittaker-smoothed UInt16 stacks with BOA_OFFSET_CORRECTED=1 harmonization),
+  and optional NISAR L-band SAR (L2 GCOV via hybrid /eodata/NISAR direct read
+  and NASA ASF DAAC fallback, with seamless S1+S2 fallback when absent) for
   large-scale, national crop type classification. Developed within the AIML4OS
   project (One Stop Shop for Artificial Intelligence in Official Statistics),
   funded by Eurostat, European Commission. Features multimodal feature fusion
-  combining NASA Harvest Presto transformer embeddings, PyTorch Deep MLP,
-  and XGBoost GBDT with Bayesian prior calibration and multi-orbit nationwide merging.
+  combining NASA Harvest Presto transformer embeddings, an auto-calibrated
+  PyTorch Deep MLP and XGBoost GBDT ensemble, dynamic Bayesian prior
+  calibration, and LPIS parcel-consensus multi-orbit nationwide merging.
 
 authors:
   - family-names: "Slesinski"
@@ -27,74 +33,15 @@ authors:
     email: "p.slesinski@stat.gov.pl"
     affiliation: "Statistics Poland"
 
-  - family-names: "Kotulak"
-    given-names: "Natalia"
-    email: "n.kotulak@stat.gov.pl"
-    affiliation: "Statistics Poland"
-
-  - family-names: "Roos"
-    given-names: "Marko"
-    email: "m.roos@cbs.nl"
-    affiliation: "Statistics Netherlands"
-
-  - family-names: "Mróz"
-    given-names: "Marek"
-    name-particle: "Prof. Dr. Hab. Eng."
-    email: "marek.mroz@uwm.edu.pl"
-    affiliation: "University of Warmia and Mazury in Olsztyn"
-
-  - family-names: "Mleczko"
-    given-names: "Magdalena"
-    name-particle: "Dr. Eng."
-    email: "magdalena.mleczko@uwm.edu.pl"
-    affiliation: "University of Warmia and Mazury in Olsztyn"
-
-  - family-names: "Gabriel"
-    given-names: "Cristina"
-    email: "cristina.gabriel@ine.pt"
-    affiliation: "Statistics Portugal"
-
-  - family-names: "Hofer"
-    given-names: "Nina"
-    email: "Nina.Hofer@statistik.gv.at"
-    affiliation: "Statistics Austria"
-
-  - family-names: "Belton"
-    given-names: "Sam"
-    name-particle: "Dr."
-    email: "sam.belton@cso.ie"
-    affiliation: "Central Statistics Office, Ireland"
-
-  - family-names: "Logakrishnan"
-    given-names: "Mohana"
-    email: "mohana.logakrishnan@cso.ie"
-    affiliation: "Central Statistics Office, Ireland"
-
-  - family-names: "Kästenbauer"
-    given-names: "Mathias"
-    email: "Mathias.Kaestenbauer@statistik.gv.at"
-    affiliation: "Statistics Austria"
-
-  - family-names: "Martins"
-    given-names: "Carla"
-    email: "Carla.MARTINS@ec.europa.eu"
-    affiliation: "Eurostat, European Commission"
-
-  - family-names: "Pallister"
-    given-names: "Ivana I. L. M."
-    email: "ilm.pallister@cbs.nl"
-    affiliation: "Statistics Netherlands"
-
-  - family-names: "Gonçalves"
-    given-names: "Isabel"
-    email: "isabel.goncalves@ine.pt"
-    affiliation: "Statistics Portugal"
-
 keywords:
   - "Sentinel-1"
   - "Sentinel-2"
+  - "NISAR"
+  - "L-band SAR"
+  - "L2 GCOV"
   - "SAR"
   - "optical remote sensing"
+  - "multimodal fusion"
   - "crop type mapping"
   - "OBIA"
   - "object-based image analysis"
@@ -323,6 +270,17 @@ references:
     notes: >-
       Primary input satellite data obtained via Copernicus Data Space Ecosystem (CDSE)
       and CreoDIAS cloud platforms.
+
+  - type: data
+    title: "NASA-ISRO Synthetic Aperture Radar (NISAR) Level-2 Geocoded Polarimetric Covariance (L2 GCOV)"
+    abbreviation: "NISAR L2 GCOV"
+    authors:
+      - name: "National Aeronautics and Space Administration (NASA) / Indian Space Research Organisation (ISRO)"
+    license: "NASA Earthdata Open Data Policy"
+    url: "https://search.asf.alaska.edu"
+    notes: >-
+      Optional L-band SAR backscatter data accessed via CreoDIAS /eodata/NISAR
+      direct read with per-granule NASA ASF DAAC fallback.
 
   - type: data
     title: "Eurostat GISCO – NUTS Administrative Boundaries"
