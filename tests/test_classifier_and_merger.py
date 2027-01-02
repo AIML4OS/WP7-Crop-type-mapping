@@ -67,6 +67,47 @@ class TestClassifierAndMerger(unittest.TestCase):
         self.assertEqual(ext.model.encoder.pos_embed.ndim, 3)
         self.assertEqual(tuple(ext.model.encoder.pos_embed.shape), (1, 56, ext.model.encoder.pos_embed.shape[-1]))
 
+    def test_presto_heterogeneous_missing_masks_in_single_batch(self):
+        ext = cls_mod.PrestoMultimodalExtractor.__new__(cls_mod.PrestoMultimodalExtractor)
+        ext.device = "cpu"
+        ext._presto_mod = presto_model
+        ext.model = presto_model.Presto.construct(max_sequence_length=24)
+        ext.model.eval()
+
+        torch.manual_seed(0)
+        s1 = torch.rand(4, 12, 2, dtype=torch.float32) * 0.5 + 0.1
+        s2 = torch.rand(4, 12, 9, dtype=torch.float32) * 0.4 + 0.05
+        # Sample 1: 3 S1 timesteps missing (NaN)
+        s1[1, [0, 3, 7], :] = float("nan")
+        # Sample 2: 5 S2 timesteps missing (0.0 / NaN) -> reproduces 6144 vs 5504 (5-token delta)
+        s2[2, [1, 2, 4, 6, 9], :] = 0.0
+        s2[2, 1, 0] = float("nan")
+        # Sample 3: ALL S1 & S2 timesteps missing (only latlon token survives)
+        s1[3, :, :] = float("nan")
+        s2[3, :, :] = float("nan")
+
+        latlons = torch.tensor(
+            [[52.0, 21.0], [52.1, 21.1], [52.2, 21.2], [52.3, 21.3]],
+            dtype=torch.float32,
+        )
+        months = torch.arange(12, dtype=torch.long)
+
+        # Joint, S1-only, and S2-only must match per-sample encoding (batch_size=1)
+        emb_j = ext.get_joint_embeddings(s1, s2, latlons, months, aggregate_monthly=False)
+        emb_s1 = ext.get_s1_embeddings(s1, latlons, months, aggregate_monthly=False)
+        emb_s2 = ext.get_s2_embeddings(s2, latlons, months, aggregate_monthly=False)
+        for name, emb in (("joint", emb_j), ("s1", emb_s1), ("s2", emb_s2)):
+            self.assertEqual(emb.shape, (4, 128), msg=name)
+            self.assertTrue(np.all(np.isfinite(emb)), msg=name)
+
+        for i in range(4):
+            ej_i = ext.get_joint_embeddings(s1[i:i+1], s2[i:i+1], latlons[i:i+1], months, aggregate_monthly=False)
+            es1_i = ext.get_s1_embeddings(s1[i:i+1], latlons[i:i+1], months, aggregate_monthly=False)
+            es2_i = ext.get_s2_embeddings(s2[i:i+1], latlons[i:i+1], months, aggregate_monthly=False)
+            np.testing.assert_allclose(emb_j[i:i+1], ej_i, atol=1e-4, rtol=1e-4)
+            np.testing.assert_allclose(emb_s1[i:i+1], es1_i, atol=1e-4, rtol=1e-4)
+            np.testing.assert_allclose(emb_s2[i:i+1], es2_i, atol=1e-4, rtol=1e-4)
+
     def test_monthly_aggregation_for_presto(self):
         # 12 steps or unique months unchanged
         s_short = torch.ones(2, 12, 2)

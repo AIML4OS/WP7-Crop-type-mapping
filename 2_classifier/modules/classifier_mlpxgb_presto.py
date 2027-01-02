@@ -1709,6 +1709,57 @@ class PrestoMultimodalExtractor:
             self.model.encoder.pos_embed = nn.Parameter(new_pos, requires_grad=False)
             self.model.encoder.max_sequence_length = seq_len + 16
 
+    def _encode_safe(
+        self,
+        x: torch.Tensor,
+        dw: torch.Tensor,
+        latlons: torch.Tensor,
+        mask: torch.Tensor,
+        month: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Runs Presto encoder safely when samples within a batch have different numbers of
+        masked (missing/NaN) timesteps. Avoids `mask_tokens` assertion errors
+        (`summed.max() == summed.min()`) by grouping identical mask counts into sub-batches.
+        Fast-paths homogeneous batches with a single encoder forward pass.
+        """
+        B = x.shape[0]
+        if B == 0:
+            return torch.empty((0, self.model.encoder.embedding_size), dtype=torch.float32, device=self.device)
+
+        counts = torch.zeros(B, dtype=torch.long, device=self.device)
+        for channel_group, channel_idxs in self.model.encoder.band_groups.items():
+            idx_slice = slice(0, 1) if channel_group == "SRTM" else slice(None)
+            grp_m = torch.max(mask[:, idx_slice, channel_idxs], dim=-1)[0]
+            counts += (grp_m > 0.5).sum(dim=1).long()
+        counts += (dw == 9).sum(dim=1).long()
+
+        if counts.min() == counts.max():
+            return self.model.encoder(
+                x=x,
+                dynamic_world=dw,
+                latlons=latlons,
+                mask=mask,
+                month=month,
+                eval_task=True,
+            )
+
+        out = None
+        for c_val in torch.unique(counts):
+            sub_idx = torch.nonzero(counts == c_val, as_tuple=False).reshape(-1)
+            sub_feat = self.model.encoder(
+                x=x[sub_idx],
+                dynamic_world=dw[sub_idx],
+                latlons=latlons[sub_idx],
+                mask=mask[sub_idx],
+                month=month[sub_idx],
+                eval_task=True,
+            )
+            if out is None:
+                out = torch.empty((B, sub_feat.shape[-1]), dtype=sub_feat.dtype, device=sub_feat.device)
+            out[sub_idx] = sub_feat
+        return out
+
     def get_joint_embeddings(
         self,
         batch_s1_vv_vh: Optional[torch.Tensor],
@@ -1895,13 +1946,12 @@ class PrestoMultimodalExtractor:
             month = months_tensor.to(self.device)
 
         with torch.no_grad():
-            features = self.model.encoder(
-                x=x,
-                dynamic_world=dw,
-                latlons=batch_latlons.to(self.device),
-                mask=mask,
-                month=month,
-                eval_task=True
+            features = self._encode_safe(
+                x,
+                dw,
+                batch_latlons.to(self.device),
+                mask,
+                month,
             )
         return features.cpu().numpy()
 
@@ -1936,13 +1986,12 @@ class PrestoMultimodalExtractor:
         month = m_fit.unsqueeze(0).expand(B, -1)
 
         with torch.no_grad():
-            features = self.model.encoder(
-                x=x,
-                dynamic_world=dw,
-                latlons=batch_latlons.to(self.device),
-                mask=mask,
-                month=month,
-                eval_task=True
+            features = self._encode_safe(
+                x,
+                dw,
+                batch_latlons.to(self.device),
+                mask,
+                month,
             )
         return features.cpu().numpy()
 
@@ -1998,13 +2047,12 @@ class PrestoMultimodalExtractor:
         month = m_fit.unsqueeze(0).expand(B, -1)
 
         with torch.no_grad():
-            features = self.model.encoder(
-                x=x,
-                dynamic_world=dw,
-                latlons=batch_latlons.to(self.device),
-                mask=mask,
-                month=month,
-                eval_task=True
+            features = self._encode_safe(
+                x,
+                dw,
+                batch_latlons.to(self.device),
+                mask,
+                month,
             )
         return features.cpu().numpy()
 
